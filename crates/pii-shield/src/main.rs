@@ -25,7 +25,9 @@ use clap::{Parser, Subcommand};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use pii_shield::{restore, PlaceholderMap, Redactor, SseRestorer};
+use pii_shield::{
+    redact_request_body, restore, NdjsonRestorer, PlaceholderMap, Redactor, SseRestorer,
+};
 use suite_policy::{append_audit_opt, counts_json, resolve_audit_path, Policy};
 
 #[derive(Debug, Parser)]
@@ -292,13 +294,16 @@ async fn handle_connection(mut socket: TcpStream, state: &ProxyState) -> Result<
     // Redact the body (JSON or text). Headers pass through untouched —
     // the upstream needs the real Authorization header.
     let body_text = String::from_utf8_lossy(&request.body);
-    let redacted = state.redactor.redact(&body_text);
-    if !redacted.map.is_empty() {
+    // Structured per-provider redaction (OpenAI/Anthropic/Gemini/
+    // Ollama text fields); unknown shapes fall back to whole-body.
+    let (redacted_text, redacted_map, provider) =
+        redact_request_body(&state.redactor, &request.path, &body_text);
+    if !redacted_map.is_empty() {
         eprintln!(
-            "pii-shield: {} {} — redacted {} value(s)",
+            "pii-shield: {} {} ({provider:?}) — redacted {} value(s)",
             request.method,
             request.path,
-            redacted.map.len()
+            redacted_map.len()
         );
     }
 
@@ -318,27 +323,36 @@ async fn handle_connection(mut socket: TcpStream, state: &ProxyState) -> Result<
         builder = builder.header(name, value);
     }
 
-    let response = builder.body(redacted.text).send().await;
-    // SSE: stream through incrementally, restoring placeholders live.
+    let response = builder.body(redacted_text).send().await;
+    // Streaming (SSE or Ollama NDJSON): forward incrementally,
+    // restoring placeholders live.
     if let Ok(resp) = &response {
-        let is_sse = resp
+        let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-        if is_sse {
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_sse = content_type.contains("text/event-stream");
+        let is_ndjson = content_type.contains("ndjson");
+        if is_sse || is_ndjson {
             let mut resp = response.expect("checked Ok");
             let status = resp.status().as_u16();
             let reason = reqwest::StatusCode::from_u16(status)
                 .ok()
                 .and_then(|s| s.canonical_reason())
                 .unwrap_or("Status");
+            let stream_ct = if is_sse {
+                "text/event-stream"
+            } else {
+                "application/x-ndjson"
+            };
             let head = format!(
-                "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nx-accel-buffering: no\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: {stream_ct}\r\ncache-control: no-cache\r\nx-accel-buffering: no\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
             );
             socket.write_all(head.as_bytes()).await?;
             socket.flush().await?;
-            let mut restorer = SseRestorer::new(redacted.map.clone());
+            let mut restorer = StreamKind::new(is_sse, redacted_map.clone());
             // Hold back a trailing incomplete UTF-8 sequence so a
             // multi-byte char split across chunks is not mangled.
             let mut utf8_tail: Vec<u8> = Vec::new();
@@ -371,7 +385,7 @@ async fn handle_connection(mut socket: TcpStream, state: &ProxyState) -> Result<
                 .unwrap_or("application/json")
                 .to_owned();
             let text = resp.text().await.unwrap_or_default();
-            (status.as_u16(), content_type, restore(&text, &redacted.map))
+            (status.as_u16(), content_type, restore(&text, &redacted_map))
         }
         Err(err) => (
             502,
@@ -392,6 +406,33 @@ async fn handle_connection(mut socket: TcpStream, state: &ProxyState) -> Result<
     socket.write_all(body.as_bytes()).await?;
     socket.flush().await?;
     Ok(())
+}
+
+enum StreamKind {
+    Sse(SseRestorer),
+    Ndjson(NdjsonRestorer),
+}
+
+impl StreamKind {
+    fn new(is_sse: bool, map: PlaceholderMap) -> Self {
+        if is_sse {
+            Self::Sse(SseRestorer::new(map))
+        } else {
+            Self::Ndjson(NdjsonRestorer::new(map))
+        }
+    }
+    fn push(&mut self, chunk: &str) -> String {
+        match self {
+            Self::Sse(r) => r.push(chunk),
+            Self::Ndjson(r) => r.push(chunk),
+        }
+    }
+    fn finish(&mut self) -> String {
+        match self {
+            Self::Sse(r) => r.finish(),
+            Self::Ndjson(r) => r.finish(),
+        }
+    }
 }
 
 /// Write one HTTP chunked-encoding chunk and flush immediately, so

@@ -120,7 +120,25 @@ impl Redactor {
     }
 
     pub fn redact(&self, input: &str) -> Redaction {
-        let mut state = State::default();
+        let mut session = self.session();
+        let text = session.redact(input);
+        Redaction {
+            text,
+            map: session.state.map,
+        }
+    }
+
+    /// Start a multi-field redaction session: placeholders stay
+    /// stable across every field redacted through it (used for
+    /// structured provider request bodies).
+    pub fn session(&self) -> RedactSession<'_> {
+        RedactSession {
+            redactor: self,
+            state: State::default(),
+        }
+    }
+
+    fn redact_with(&self, input: &str, state: &mut State) -> String {
         let mut text = input.to_owned();
 
         for pattern in &self.patterns {
@@ -157,10 +175,23 @@ impl Redactor {
                 .into_owned();
         }
 
-        Redaction {
-            text,
-            map: state.map,
-        }
+        text
+    }
+}
+
+/// See [`Redactor::session`].
+pub struct RedactSession<'a> {
+    redactor: &'a Redactor,
+    state: State,
+}
+
+impl RedactSession<'_> {
+    pub fn redact(&mut self, input: &str) -> String {
+        self.redactor.redact_with(input, &mut self.state)
+    }
+
+    pub fn into_map(self) -> PlaceholderMap {
+        self.state.map
     }
 }
 
@@ -384,6 +415,12 @@ enum FragmentKind {
     OpenAiDelta,
     /// Anthropic-style `delta.text`.
     AnthropicDelta,
+    /// Gemini-style `candidates[0].content.parts[i].text`.
+    GeminiPart(usize),
+    /// Ollama `/api/chat` NDJSON `message.content`.
+    OllamaChat,
+    /// Ollama `/api/generate` NDJSON `response`.
+    OllamaGenerate,
 }
 
 fn get_fragment(value: &serde_json::Value) -> Option<(FragmentKind, String)> {
@@ -403,6 +440,29 @@ fn get_fragment(value: &serde_json::Value) -> Option<(FragmentKind, String)> {
     {
         return Some((FragmentKind::AnthropicDelta, text.to_owned()));
     }
+    if let Some(parts) = value
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+    {
+        for (i, part) in parts.iter().enumerate() {
+            if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                return Some((FragmentKind::GeminiPart(i), text.to_owned()));
+            }
+        }
+    }
+    if let Some(content) = value
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+    {
+        return Some((FragmentKind::OllamaChat, content.to_owned()));
+    }
+    if let Some(response) = value.get("response").and_then(|r| r.as_str()) {
+        return Some((FragmentKind::OllamaGenerate, response.to_owned()));
+    }
     None
 }
 
@@ -414,6 +474,15 @@ fn set_fragment(value: &mut serde_json::Value, kind: FragmentKind, text: &str) {
             .and_then(|c| c.get_mut("delta"))
             .and_then(|d| d.get_mut("content")),
         FragmentKind::AnthropicDelta => value.get_mut("delta").and_then(|d| d.get_mut("text")),
+        FragmentKind::GeminiPart(i) => value
+            .get_mut("candidates")
+            .and_then(|c| c.get_mut(0))
+            .and_then(|c| c.get_mut("content"))
+            .and_then(|c| c.get_mut("parts"))
+            .and_then(|p| p.get_mut(i))
+            .and_then(|part| part.get_mut("text")),
+        FragmentKind::OllamaChat => value.get_mut("message").and_then(|m| m.get_mut("content")),
+        FragmentKind::OllamaGenerate => value.get_mut("response"),
     };
     if let Some(slot) = slot {
         *slot = serde_json::Value::String(text.to_owned());
@@ -576,6 +645,208 @@ impl SseRestorer {
         }
         out.push_str(&Self::render(&event_name, &json.to_string()));
         out
+    }
+}
+
+/// LLM API shape detected from request path / body, used to redact
+/// only the text fields (never e.g. Gemini `inlineData` base64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Ollama,
+    Unknown,
+}
+
+pub fn detect_provider(path: &str, body: &serde_json::Value) -> Provider {
+    let path = path.split('?').next().unwrap_or(path);
+    if path.contains(":generateContent")
+        || path.contains(":streamGenerateContent")
+        || body.get("contents").is_some()
+    {
+        return Provider::Gemini;
+    }
+    if path.starts_with("/api/chat")
+        || path.starts_with("/api/generate")
+        || (body.get("prompt").is_some() && body.get("model").is_some())
+    {
+        return Provider::Ollama;
+    }
+    if path.contains("/messages") || body.get("system").is_some() && body.get("messages").is_some()
+    {
+        return Provider::Anthropic;
+    }
+    if body.get("messages").is_some() {
+        return Provider::OpenAi;
+    }
+    Provider::Unknown
+}
+
+fn redact_str(session: &mut RedactSession<'_>, value: &mut serde_json::Value) {
+    if let Some(s) = value.as_str() {
+        let redacted = session.redact(s);
+        *value = serde_json::Value::String(redacted);
+    }
+}
+
+fn redact_parts(session: &mut RedactSession<'_>, parts: &mut serde_json::Value) {
+    if let Some(parts) = parts.as_array_mut() {
+        for part in parts {
+            if let Some(text) = part.get_mut("text") {
+                redact_str(session, text);
+            }
+        }
+    }
+}
+
+/// Redact a request body. Known provider shapes (OpenAI, Anthropic,
+/// Gemini `contents[].parts[].text`, Ollama `messages[].content` /
+/// `prompt`) are redacted field-by-field with stable placeholders;
+/// anything else falls back to whole-body text redaction.
+pub fn redact_request_body(
+    redactor: &Redactor,
+    path: &str,
+    body: &str,
+) -> (String, PlaceholderMap, Provider) {
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) else {
+        let r = redactor.redact(body);
+        return (r.text, r.map, Provider::Unknown);
+    };
+    let provider = detect_provider(path, &json);
+    if provider == Provider::Unknown {
+        let r = redactor.redact(body);
+        return (r.text, r.map, provider);
+    }
+    let mut session = redactor.session();
+    match provider {
+        Provider::Gemini => {
+            if let Some(contents) = json.get_mut("contents").and_then(|c| c.as_array_mut()) {
+                for content in contents {
+                    if let Some(parts) = content.get_mut("parts") {
+                        redact_parts(&mut session, parts);
+                    }
+                }
+            }
+            if let Some(parts) = json
+                .get_mut("systemInstruction")
+                .and_then(|s| s.get_mut("parts"))
+            {
+                redact_parts(&mut session, parts);
+            }
+        }
+        Provider::Ollama => {
+            if let Some(messages) = json.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                for message in messages {
+                    if let Some(content) = message.get_mut("content") {
+                        redact_str(&mut session, content);
+                    }
+                }
+            }
+            for field in ["prompt", "system"] {
+                if let Some(v) = json.get_mut(field) {
+                    redact_str(&mut session, v);
+                }
+            }
+        }
+        Provider::OpenAi | Provider::Anthropic => {
+            if let Some(system) = json.get_mut("system") {
+                redact_str(&mut session, system);
+            }
+            if let Some(messages) = json.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                for message in messages {
+                    match message.get_mut("content") {
+                        Some(content) if content.is_string() => redact_str(&mut session, content),
+                        Some(content) => redact_parts(&mut session, content),
+                        None => {}
+                    }
+                }
+            }
+        }
+        Provider::Unknown => unreachable!(),
+    }
+    (json.to_string(), session.into_map(), provider)
+}
+
+/// Incremental restorer for Ollama NDJSON streaming
+/// (`application/x-ndjson`): one JSON object per line,
+/// `message.content` (`/api/chat`) or `response` (`/api/generate`).
+/// Same split-placeholder handling as [`SseRestorer`]: a fragment
+/// ending mid-placeholder is held and merged into the next line.
+#[derive(Debug)]
+pub struct NdjsonRestorer {
+    map: PlaceholderMap,
+    pending: String,
+    held: Option<(serde_json::Value, String, FragmentKind)>,
+}
+
+impl NdjsonRestorer {
+    pub fn new(map: PlaceholderMap) -> Self {
+        Self {
+            map,
+            pending: String::new(),
+            held: None,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+        while let Some(pos) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=pos).collect();
+            out.push_str(&self.handle_line(line.trim_end_matches(['\n', '\r'])));
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        let mut out = String::new();
+        if !self.pending.trim().is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            out.push_str(&self.handle_line(line.trim()));
+        }
+        out.push_str(&self.flush_held());
+        out
+    }
+
+    fn flush_held(&mut self) -> String {
+        match self.held.take() {
+            Some((mut json, fragment, kind)) => {
+                let restored = restore(&fragment, &self.map);
+                set_fragment(&mut json, kind, &restored);
+                format!("{json}\n")
+            }
+            None => String::new(),
+        }
+    }
+
+    fn handle_line(&mut self, line: &str) -> String {
+        if line.trim().is_empty() {
+            return String::new();
+        }
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(line) else {
+            let mut out = self.flush_held();
+            out.push_str(&restore(line, &self.map));
+            out.push('\n');
+            return out;
+        };
+        let Some((kind, fragment)) = get_fragment(&json) else {
+            let mut out = self.flush_held();
+            out.push_str(&restore(line, &self.map));
+            out.push('\n');
+            return out;
+        };
+        let combined = match self.held.take() {
+            Some((_, held_fragment, _)) => format!("{held_fragment}{fragment}"),
+            None => fragment,
+        };
+        if !partial_placeholder_suffix(&combined, &self.map).is_empty() {
+            self.held = Some((json, combined, kind));
+            return String::new();
+        }
+        let restored = restore(&combined, &self.map);
+        set_fragment(&mut json, kind, &restored);
+        format!("{json}\n")
     }
 }
 
@@ -797,5 +1068,82 @@ mod tests {
         assert_eq!(out, ""); // fragment ends mid-placeholder: held
         let out = r.push(&format!("{}\n\n", sse_delta("IL_1>")));
         assert!(out.contains("jane@example.com"), "{out}");
+    }
+    #[test]
+    fn gemini_request_redaction_and_sse_restore() {
+        let body = r#"{"contents":[{"role":"user","parts":[{"text":"mail jane@example.com"},{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}}]}],"systemInstruction":{"parts":[{"text":"cc jane@example.com"}]}}"#;
+        let (out, map, provider) = redact_request_body(
+            &redactor(),
+            "/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse",
+            body,
+        );
+        assert_eq!(provider, Provider::Gemini);
+        assert!(!out.contains("jane@example.com"), "{out}");
+        assert!(out.contains("<EMAIL_1>"), "{out}");
+        assert!(out.contains("aGVsbG8="), "inlineData untouched: {out}");
+        assert_eq!(map.len(), 1, "stable placeholder across fields");
+        // SSE restore, placeholder split across events.
+        let ev = |text: &str| {
+            format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":{}}}]}}}}]}}\n\n",
+                serde_json::to_string(text).unwrap()
+            )
+        };
+        let stream = format!("{}{}", ev("mail <EMA"), ev("IL_1> done"));
+        let mut r = SseRestorer::new(map);
+        let out = r.push(&stream) + &r.finish();
+        assert!(out.contains("jane@example.com"), "{out}");
+        assert!(!out.contains("<EMAIL_1>"), "{out}");
+    }
+
+    #[test]
+    fn ollama_request_redaction_and_ndjson_restore() {
+        let (out, map, provider) = redact_request_body(
+            &redactor(),
+            "/api/chat",
+            r#"{"model":"llama3","messages":[{"role":"user","content":"mail jane@example.com"}]}"#,
+        );
+        assert_eq!(provider, Provider::Ollama);
+        assert!(out.contains("<EMAIL_1>") && !out.contains("jane@"), "{out}");
+        let (out2, _, _) = redact_request_body(
+            &redactor(),
+            "/api/generate",
+            r#"{"model":"llama3","prompt":"mail jane@example.com","system":"be brief"}"#,
+        );
+        assert!(out2.contains("<EMAIL_1>"), "{out2}");
+        // NDJSON chat stream, split placeholder, every chunk split.
+        let stream = "{\"message\":{\"role\":\"assistant\",\"content\":\"mail <EMA\"},\"done\":false}\n{\"message\":{\"role\":\"assistant\",\"content\":\"IL_1>\"},\"done\":true}\n";
+        for split in 0..=stream.len() {
+            let mut r = NdjsonRestorer::new(map.clone());
+            let out = r.push(&stream[..split]) + &r.push(&stream[split..]) + &r.finish();
+            assert!(out.contains("jane@example.com"), "split {split}: {out}");
+            assert!(!out.contains("<EMAIL_1>"), "split {split}: {out}");
+        }
+        // NDJSON generate shape.
+        let mut r = NdjsonRestorer::new(map);
+        let out = r.push("{\"response\":\"hi <EMAIL_1>\",\"done\":false}\n") + &r.finish();
+        assert!(out.contains("hi jane@example.com"), "{out}");
+    }
+
+    #[test]
+    fn provider_detection_shapes() {
+        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(
+            detect_provider("/v1/chat/completions", &j(r#"{"messages":[]}"#)),
+            Provider::OpenAi
+        );
+        assert_eq!(
+            detect_provider("/v1/messages", &j(r#"{"messages":[]}"#)),
+            Provider::Anthropic
+        );
+        assert_eq!(
+            detect_provider("/x", &j(r#"{"contents":[]}"#)),
+            Provider::Gemini
+        );
+        assert_eq!(
+            detect_provider("/api/generate", &j(r#"{}"#)),
+            Provider::Ollama
+        );
+        assert_eq!(detect_provider("/x", &j(r#"{"foo":1}"#)), Provider::Unknown);
     }
 }

@@ -250,3 +250,145 @@ fn serve_streams_sse_with_live_restore() {
     );
     assert!(received.contains("[DONE]"), "{received}");
 }
+
+/// Generic mock-upstream proxy test: asserts upstream body is
+/// redacted, returns `response_head` + chunked `chunks`, and
+/// returns everything the client received.
+fn proxy_round_trip(path: &str, payload: &str, response_head: &str, chunks: &[&str]) -> String {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::time::Duration;
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let head = response_head.to_owned();
+    let chunks: Vec<String> = chunks.iter().map(|c| c.to_string()).collect();
+    let thread = std::thread::spawn(move || {
+        let (mut sock, _) = upstream.accept().unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        assert!(body.contains("<EMAIL_1>"), "upstream redacted: {body}");
+        assert!(!body.contains("jane@example.com"), "no raw PII: {body}");
+        write!(sock, "{head}").unwrap();
+        for chunk in &chunks {
+            write!(sock, "{:x}\r\n{chunk}\r\n", chunk.len()).unwrap();
+            sock.flush().unwrap();
+        }
+        write!(sock, "0\r\n\r\n").unwrap();
+        sock.flush().unwrap();
+    });
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = probe.local_addr().unwrap();
+    drop(probe);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pii-shield"))
+        .args([
+            "serve",
+            "--listen",
+            &listen.to_string(),
+            "--upstream",
+            &format!("http://{upstream_addr}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut client = loop {
+        match std::net::TcpStream::connect(listen) {
+            Ok(s) => break s,
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    write!(
+        client,
+        "POST {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .unwrap();
+    client.flush().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut received = String::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => received.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(e) => panic!("read failed: {e}; received: {received}"),
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    thread.join().unwrap();
+    received
+}
+
+#[test]
+fn serve_gemini_sse_restore() {
+    let ev = |text: &str| {
+        format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":{}}}]}}}}]}}\n\n",
+            serde_json::to_string(text).unwrap()
+        )
+    };
+    let received = proxy_round_trip(
+        "/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse",
+        r#"{"contents":[{"role":"user","parts":[{"text":"mail jane@example.com"}]}]}"#,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+        &[&ev("mail <EMA"), &ev("IL_1> done")],
+    );
+    assert!(received.contains("jane@example.com"), "{received}");
+    assert!(!received.contains("<EMAIL_1>"), "{received}");
+    assert!(!received.contains("<EMA"), "{received}");
+}
+
+#[test]
+fn serve_ollama_ndjson_restore() {
+    let received = proxy_round_trip(
+        "/api/chat",
+        r#"{"model":"llama3","messages":[{"role":"user","content":"mail jane@example.com"}]}"#,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\n\r\n",
+        &[
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"mail <EMA\"},\"done\":false}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"IL_1>\"},\"done\":true}\n",
+        ],
+    );
+    assert!(received.contains("application/x-ndjson"), "{received}");
+    assert!(received.contains("jane@example.com"), "{received}");
+    assert!(!received.contains("<EMAIL_1>"), "{received}");
+}
+
+#[test]
+fn serve_ollama_generate_non_streaming_restore() {
+    let body = r#"{"model":"llama3","response":"mail <EMAIL_1>","done":true}"#;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    // Non-chunked upstream: reqwest handles it; our helper still
+    // writes it as one chunk, so declare chunked instead.
+    let head = head.replace(
+        &format!("content-length: {}", body.len()),
+        "transfer-encoding: chunked",
+    );
+    let received = proxy_round_trip(
+        "/api/generate",
+        r#"{"model":"llama3","prompt":"mail jane@example.com","stream":false}"#,
+        &head,
+        &[body],
+    );
+    assert!(received.contains("jane@example.com"), "{received}");
+    assert!(!received.contains("<EMAIL_1>"), "{received}");
+}
