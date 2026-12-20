@@ -24,6 +24,7 @@ use serde_json::Value;
 use slop_guard::{
     assess_offline, find_manifests, parse_manifest, Assessment, Dependency, Ecosystem, Finding,
 };
+use suite_policy::{append_audit_opt, resolve_audit_path, Policy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -50,12 +51,23 @@ enum Cmd {
         /// `ecosystem:name`, `#` comments allowed).
         #[arg(long)]
         allowlist: Option<PathBuf>,
-        /// Block packages first published fewer than this many days ago.
-        #[arg(long, default_value_t = 30)]
-        min_age_days: u64,
-        /// Warn when total/monthly downloads are below this.
-        #[arg(long, default_value_t = 100)]
-        min_downloads: u64,
+        /// Block packages first published fewer than this many days ago
+        /// (default 30, or policy min_package_age_days).
+        #[arg(long)]
+        min_age_days: Option<u64>,
+        /// Warn when total/monthly downloads are below this
+        /// (default 100, or policy min_downloads).
+        #[arg(long)]
+        min_downloads: Option<u64>,
+        /// Unified policy.toml (CLI flags override policy values).
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Append a hash-chained audit entry to this JSONL file.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        /// Report blocked packages but exit 0 (or policy warn_only).
+        #[arg(long)]
+        warn_only: bool,
         /// Output format: human text or machine-readable JSON (CI).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -76,10 +88,24 @@ fn main() -> Result<()> {
         allowlist,
         min_age_days,
         min_downloads,
+        policy,
+        audit_log,
+        warn_only,
         format,
     } = args.command;
 
-    let allowlist = load_allowlist(allowlist.as_deref())?;
+    let policy = Policy::load_opt(policy.as_deref())?;
+    let audit_path = resolve_audit_path(audit_log, &policy);
+    let offline = offline || policy.slop_guard.offline.unwrap_or(false);
+    let warn_only = warn_only || policy.slop_guard.warn_only.unwrap_or(false);
+    let min_age_days = min_age_days
+        .or(policy.slop_guard.min_package_age_days)
+        .unwrap_or(30);
+    let min_downloads = min_downloads
+        .or(policy.slop_guard.min_downloads)
+        .unwrap_or(100);
+    let allowlist_path = allowlist.or_else(|| policy.slop_guard.allowlist.clone());
+    let allowlist = load_allowlist(allowlist_path.as_deref())?;
     let manifests = find_manifests(&path);
     if manifests.is_empty() {
         eprintln!(
@@ -134,8 +160,29 @@ fn main() -> Result<()> {
         OutputFormat::Json => report_json(&assessments, dependencies.len(), skipped, offline),
     }
 
-    if assessments.iter().any(Assessment::is_blocked) {
-        std::process::exit(1);
+    let blocked_names: Vec<String> = assessments
+        .iter()
+        .filter(|a| a.is_blocked())
+        .map(|a| format!("{}:{}", a.dependency.ecosystem.label(), a.dependency.name))
+        .collect();
+    append_audit_opt(
+        audit_path.as_deref(),
+        "slop-guard",
+        "check",
+        serde_json::json!({
+            "checked": dependencies.len(),
+            "blocked": blocked_names,
+            "allowlisted": skipped,
+            "offline": offline,
+            "warn_only": warn_only,
+        }),
+    )?;
+    if !blocked_names.is_empty() {
+        if warn_only {
+            eprintln!("slop-guard: warn-only mode — blocked packages reported, exit 0");
+        } else {
+            std::process::exit(1);
+        }
     }
     Ok(())
 }

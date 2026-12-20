@@ -9,6 +9,7 @@ homepage.workspace = true
 description = "Blocks AI-hallucinated (slopsquatted) packages before they are installed"
 
 [dependencies]
+suite-policy = { path = "../suite-policy" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

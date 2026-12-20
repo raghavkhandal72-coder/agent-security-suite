@@ -110,3 +110,41 @@ fn go_mod_scanned_and_json_format_works() {
     assert_eq!(blocked[0]["name"], "github.com/spf13/cobraa");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn policy_warn_only_and_audit_log() {
+    let dir = fixture_dir("policy");
+    // "expres" is a typosquat of express → blocked offline.
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"expres":"^4.18.0"}}"#,
+    )
+    .unwrap();
+    let policy = dir.join("policy.toml");
+    let audit = dir.join("audit.jsonl");
+    std::fs::write(
+        &policy,
+        "[slop_guard]\nwarn_only = true\nmin_package_age_days = 45\n",
+    )
+    .unwrap();
+
+    // Without policy: blocked, exit non-zero.
+    let (ok, _) = check(&dir, &[]);
+    assert!(!ok);
+
+    // With warn-only policy: reported but exit 0; audit entry written.
+    let (ok, stdout) = check(
+        &dir,
+        &[
+            "--policy",
+            policy.to_str().unwrap(),
+            "--audit-log",
+            audit.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "warn-only policy should exit 0: {stdout}");
+    assert!(stdout.contains("BLOCKED"));
+    let log = std::fs::read_to_string(&audit).unwrap();
+    assert!(log.contains("npm:expres"), "audit log: {log}");
+    assert!(log.contains("\"warn_only\":true"));
+}
