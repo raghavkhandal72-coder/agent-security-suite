@@ -185,3 +185,43 @@ fn import_dry_run_shred_and_gitignore() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn completions_for_bash_zsh_fish() {
+    for shell in ["bash", "zsh", "fish"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_env-ghost"))
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}: {}", output.status);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("env-ghost"),
+            "{shell} completions: {stdout:.200}"
+        );
+        assert!(
+            stdout.contains("direnv"),
+            "{shell} completions missing direnv"
+        );
+    }
+}
+
+#[test]
+fn direnv_exports_and_envrc_snippet() {
+    let output = Command::new(env!("CARGO_BIN_EXE_env-ghost"))
+        .args(["direnv", "--backend", "env", "ENV_GHOST_DIRENV_CLI"])
+        .env("ENV_GHOST_DIRENV_CLI", "v'1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "status: {}", output.status);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r"export ENV_GHOST_DIRENV_CLI='v'\''1'"
+    );
+    let snippet = Command::new(env!("CARGO_BIN_EXE_env-ghost"))
+        .args(["direnv", "--envrc"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&snippet.stdout);
+    assert!(stdout.contains("eval \"$(env-ghost direnv)\""), "{stdout}");
+}

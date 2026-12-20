@@ -15,15 +15,15 @@ use std::io::{IsTerminal, Read};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use env_ghost::{
-    audit_log_path, check_secrets, delete_secret, ensure_gitignored, fetch_secret, import_entries,
-    load_registry, parse_dotenv, registry_path, save_registry, shred_file, store_secret,
-    validate_name, Backend,
+    audit_log_path, check_secrets, delete_secret, direnv_exports, ensure_gitignored, fetch_secret,
+    import_entries, load_registry, parse_dotenv, registry_path, save_registry, shred_file,
+    store_secret, validate_name, Backend,
 };
 use suite_policy::{append_audit, Policy};
 
@@ -104,6 +104,26 @@ enum Cmd {
         #[arg(long, default_value = "keychain")]
         backend: Backend,
     },
+    /// Print shell completions (bash, zsh, fish, elvish, powershell).
+    /// e.g. `env-ghost completions zsh > ~/.zfunc/_env-ghost`
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Print `export NAME='value'` lines for direnv. Put
+    /// `eval "$(env-ghost direnv)"` in .envrc (see --envrc), or
+    /// `eval "$(env-ghost direnv NAME ...)"` for specific secrets.
+    /// This is the one explicit command whose stdout carries values;
+    /// never redirect it to a file.
+    Direnv {
+        /// Secret names to export (default: all registered names).
+        names: Vec<String>,
+        #[arg(long, default_value = "keychain")]
+        backend: Backend,
+        /// Print a ready-to-paste .envrc snippet instead (no values).
+        #[arg(long)]
+        envrc: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -132,6 +152,20 @@ fn main() -> Result<()> {
         } => import(&path, shred, dry_run, force, backend),
         Cmd::List => list(),
         Cmd::Check { names, backend } => check(&names, backend),
+        Cmd::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Args::command(),
+                "env-ghost",
+                &mut std::io::stdout(),
+            );
+            Ok(())
+        }
+        Cmd::Direnv {
+            names,
+            backend,
+            envrc,
+        } => direnv(&names, backend, envrc),
     }
 }
 
@@ -316,5 +350,32 @@ fn import(path: &PathBuf, shred: bool, dry_run: bool, force: bool, backend: Back
             eprintln!("env-ghost: added .env to .gitignore next to it");
         }
     }
+    Ok(())
+}
+
+fn direnv(names: &[String], backend: Backend, envrc: bool) -> Result<()> {
+    if envrc {
+        let suffix = if names.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", names.join(" "))
+        };
+        println!("# .envrc — secrets come from the OS keychain via env-ghost;");
+        println!("# no .env file on disk. Run `direnv allow` after adding.");
+        println!("eval \"$(env-ghost direnv{suffix})\"");
+        return Ok(());
+    }
+    let names = if names.is_empty() {
+        load_registry(&registry_path())?.names
+    } else {
+        names.to_vec()
+    };
+    if names.is_empty() {
+        bail!("no secrets registered (store one with `env-ghost set NAME`)");
+    }
+    for line in direnv_exports(backend, &names)? {
+        println!("{line}");
+    }
+    audit("direnv", &names);
     Ok(())
 }

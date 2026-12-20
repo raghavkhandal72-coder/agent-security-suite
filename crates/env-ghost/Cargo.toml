@@ -6,12 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+keywords = ["secrets", "keychain", "env", "security"]
+categories = ["command-line-utilities", "authentication"]
+readme = "README.md"
 description = "Inject secrets from the OS keychain into a child process — no .env file on disk"
 
 [dependencies]
-suite-policy = { path = "../suite-policy" }
+suite-policy = { package = "agent-security-suite-policy", version = "0.2.0", path = "../suite-policy" }
 anyhow.workspace = true
 clap.workspace = true
+clap_complete = "4"
 serde.workspace = true
 serde_json.workspace = true
 keyring.workspace = true
