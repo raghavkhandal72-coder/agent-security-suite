@@ -77,3 +77,39 @@ fn filter_stats_and_patterns_file() {
     assert!(stderr.contains("EMAIL=1"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn policy_redact_categories_and_audit_counts_only() {
+    let dir = std::env::temp_dir().join(format!(
+        "pii-shield-policy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy = dir.join("policy.toml");
+    let audit = dir.join("audit.jsonl");
+    // Only SECRET category: the email must pass through untouched.
+    std::fs::write(&policy, "[pii_shield]\nredact = [\"SECRET\"]\n").unwrap();
+    let out = run(
+        &[
+            "filter",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--audit-log",
+            audit.to_str().unwrap(),
+        ],
+        &format!(
+            "mail jane@example.com key {}",
+            concat!("sk-", "proj-", "abcdef1234567890XYZ")
+        ),
+    );
+    assert!(out.contains("jane@example.com"), "email kept: {out}");
+    assert!(out.contains("<SECRET_1>"), "secret redacted: {out}");
+    let log = std::fs::read_to_string(&audit).unwrap();
+    assert!(log.contains("\"SECRET\":1"), "audit counts: {log}");
+    assert!(!log.contains("jane@example.com"), "no raw PII in audit");
+    assert!(!log.contains("sk-proj"), "no raw secret in audit");
+}

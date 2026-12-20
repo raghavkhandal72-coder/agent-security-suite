@@ -9,6 +9,7 @@ homepage.workspace = true
 description = "Local LLM proxy that redacts PII and secrets before requests leave your machine"
 
 [dependencies]
+suite-policy = { path = "../suite-policy" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

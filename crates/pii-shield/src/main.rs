@@ -25,6 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use pii_shield::{restore, PlaceholderMap, Redactor};
+use suite_policy::{append_audit_opt, counts_json, resolve_audit_path, Policy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -54,6 +55,9 @@ enum Cmd {
         /// bare regex; `#` comments allowed).
         #[arg(long)]
         patterns_file: Option<PathBuf>,
+        /// Unified policy.toml (CLI flags override policy values).
+        #[arg(long)]
+        policy: Option<PathBuf>,
     },
     /// Redact stdin to stdout (pipeline use).
     Filter {
@@ -67,6 +71,11 @@ enum Cmd {
         /// Also write the placeholder map JSON to this file.
         #[arg(long)]
         map_out: Option<PathBuf>,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Append a hash-chained audit entry (counts only, never raw PII).
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
     },
     /// Restore placeholders in stdin using a map written by `filter`.
     Restore {
@@ -84,14 +93,29 @@ async fn main() -> Result<()> {
             patterns_file,
             stats,
             map_out,
+            policy,
+            audit_log,
         } => {
-            let mut redactor = Redactor::new(&custom_regex)?;
+            let policy = Policy::load_opt(policy.as_deref())?;
+            let audit_path = resolve_audit_path(audit_log, &policy);
+            let patterns_file = patterns_file.or_else(|| policy.pii_shield.patterns_file.clone());
+            let mut redactor =
+                Redactor::new(&custom_regex)?.only_categories(&policy.pii_shield.redact);
             if let Some(path) = &patterns_file {
                 redactor = redactor.with_patterns_file(path)?;
             }
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let redacted = redactor.redact(&input);
+            append_audit_opt(
+                audit_path.as_deref(),
+                "pii-shield",
+                "filter",
+                serde_json::json!({
+                    "redacted_total": redacted.map.len(),
+                    "counts": counts_json(&redacted.counts_by_category()),
+                }),
+            )?;
             print!("{}", redacted.text);
             if stats {
                 let counts: Vec<String> = redacted
@@ -130,12 +154,16 @@ async fn main() -> Result<()> {
             upstream,
             custom_regex,
             patterns_file,
+            policy,
         } => {
+            let policy = Policy::load_opt(policy.as_deref())?;
+            let patterns_file = patterns_file.or_else(|| policy.pii_shield.patterns_file.clone());
             serve(
                 &listen,
                 upstream.trim_end_matches('/').to_owned(),
                 &custom_regex,
                 patterns_file.as_deref(),
+                &policy.pii_shield.redact,
             )
             .await
         }
@@ -153,8 +181,9 @@ async fn serve(
     upstream: String,
     custom_regex: &[String],
     patterns_file: Option<&std::path::Path>,
+    redact_categories: &[String],
 ) -> Result<()> {
-    let mut redactor = Redactor::new(custom_regex)?;
+    let mut redactor = Redactor::new(custom_regex)?.only_categories(redact_categories);
     if let Some(path) = patterns_file {
         redactor = redactor.with_patterns_file(path)?;
     }

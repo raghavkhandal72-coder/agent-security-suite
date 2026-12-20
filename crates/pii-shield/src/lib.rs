@@ -77,6 +77,19 @@ impl Redactor {
         })
     }
 
+    /// Keep only the named built-in categories (policy `redact = [...]`).
+    /// Custom patterns are always kept. Empty list = keep everything.
+    pub fn only_categories(mut self, categories: &[String]) -> Self {
+        if !categories.is_empty() {
+            self.patterns.retain(|p| {
+                categories
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(p.category))
+            });
+        }
+        self
+    }
+
     /// Add patterns from a patterns file: one per line, either a bare
     /// regex (→ `<CUSTOM_n>`) or `CATEGORY=regex` (→ `<CATEGORY_n>`,
     /// category upper-cased, `[A-Z0-9_]`). `#` comments and blank
