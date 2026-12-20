@@ -7,6 +7,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- env-ghost: `import <path> [--shred] [--dry-run] [--force]
+  [--backend keychain|env]` 1-command .env migration — full dotenv
+  parsing (export prefix, single/double quotes + escapes, comments,
+  multiline quoted values; no interpolation), store + read-back
+  verification per key (names only in output), existing keys skipped
+  unless `--force`, `--shred` overwrites (zeros + random, fsync) and
+  deletes the file only after verified import and ensures `.gitignore`
+  covers it.
+- mcp-lock: prompts/resources locking — `lock`/`verify`/`proxy` now
+  pin `prompts/list` and `resources/list` +
+  `resources/templates/list` alongside `tools/list`, with
+  surface-labelled diffs. Old lockfiles without prompts/resources
+  still verify (warn "not locked", never fail) until re-locked.
+- slop-guard: GitHub Action PR gate — root composite `action.yml`
+  downloads the release binary, verifies it against `SHA256SUMS`,
+  runs the check, writes a job summary, and fails on blocked
+  packages (`fail-on-block` input). Example `paths:`-filtered
+  workflow in `docs/GITHUB_ACTIONS.md`. Not yet Marketplace-listed.
 - mcp-lock: `init --client claude|cursor|codex|vscode [--config PATH]
   [--dry-run] [--lock PATH]` 1-command auto-setup — locates the client
   config, backs it up (`<file>.bak-<timestamp>`), wraps every MCP
