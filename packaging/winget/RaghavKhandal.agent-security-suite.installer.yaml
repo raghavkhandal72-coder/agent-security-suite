@@ -1,0 +1,21 @@
+PackageIdentifier: RaghavKhandal.agent-security-suite
+PackageVersion: 0.2.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: mcp-lock.exe
+    PortableCommandAlias: mcp-lock
+  - RelativeFilePath: pii-shield.exe
+    PortableCommandAlias: pii-shield
+  - RelativeFilePath: env-ghost.exe
+    PortableCommandAlias: env-ghost
+  - RelativeFilePath: slop-guard.exe
+    PortableCommandAlias: slop-guard
+  - RelativeFilePath: agent-suite.exe
+    PortableCommandAlias: agent-suite
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/raghavkhandal72-coder/agent-security-suite/releases/download/v0.2.0/agent-security-suite-v0.2.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: REPLACE_WITH_RELEASE_ASSET_SHA256
+ManifestType: installer
+ManifestVersion: 1.6.0

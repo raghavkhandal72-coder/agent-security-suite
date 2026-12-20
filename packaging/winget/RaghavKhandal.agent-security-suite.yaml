@@ -1,0 +1,8 @@
+# winget manifest — submit to microsoft/winget-pkgs under
+# manifests/r/RaghavKhandal/agent-security-suite/0.2.0/ after a release with Windows assets.
+# InstallerSha256 must be filled from the real release asset before submission.
+PackageIdentifier: RaghavKhandal.agent-security-suite
+PackageVersion: 0.2.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0
