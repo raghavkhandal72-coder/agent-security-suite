@@ -4,6 +4,8 @@
 
 # agent-security-suite
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/raghavkhandal72-coder/agent-security-suite/badge)](https://scorecard.dev/viewer/?uri=github.com/raghavkhandal72-coder/agent-security-suite)
+
 **Four small Rust guardrails for the ways local AI agents actually bite you.**
 
 [![CI](https://github.com/raghavkhandal72-coder/agent-security-suite/actions/workflows/ci.yml/badge.svg)](https://github.com/raghavkhandal72-coder/agent-security-suite/actions/workflows/ci.yml)
@@ -610,3 +612,5 @@ env-ghost completions zsh            # shell completions (bash/zsh/fish/...)
 env-ghost direnv --envrc             # .envrc snippet; secrets from keychain, no .env
 slop-guard check . --offline --transitive   # full Cargo.lock graph audit
 ```
+
+`agent-suite demo` inspects a bundled typosquat sample. Install also via `cargo binstall <crate>`, Docker, or Nix — definitions in-repo, verify locally. See docs/TROUBLESHOOTING.md.

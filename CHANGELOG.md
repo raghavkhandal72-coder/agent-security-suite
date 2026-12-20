@@ -142,3 +142,5 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 [Unreleased]: https://github.com/raghavkhandal72-coder/agent-security-suite/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/raghavkhandal72-coder/agent-security-suite/releases/tag/v0.1.0
+
+- cargo-binstall/Docker/Nix/demo/troubleshooting/NO_COLOR.
