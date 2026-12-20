@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
 use slop_guard::{
@@ -56,7 +56,16 @@ enum Cmd {
         /// Warn when total/monthly downloads are below this.
         #[arg(long, default_value_t = 100)]
         min_downloads: u64,
+        /// Output format: human text or machine-readable JSON (CI).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
 }
 
 fn main() -> Result<()> {
@@ -67,13 +76,14 @@ fn main() -> Result<()> {
         allowlist,
         min_age_days,
         min_downloads,
+        format,
     } = args.command;
 
     let allowlist = load_allowlist(allowlist.as_deref())?;
     let manifests = find_manifests(&path);
     if manifests.is_empty() {
         eprintln!(
-            "slop-guard: no package.json / requirements.txt / Cargo.toml found under {}",
+            "slop-guard: no package.json / requirements.txt / Cargo.toml / go.mod found under {}",
             path.display()
         );
         std::process::exit(2);
@@ -119,7 +129,10 @@ fn main() -> Result<()> {
         assessments.push(assessment);
     }
 
-    report(&assessments, dependencies.len(), skipped, offline);
+    match format {
+        OutputFormat::Text => report(&assessments, dependencies.len(), skipped, offline),
+        OutputFormat::Json => report_json(&assessments, dependencies.len(), skipped, offline),
+    }
 
     if assessments.iter().any(Assessment::is_blocked) {
         std::process::exit(1);
@@ -185,6 +198,55 @@ fn report(assessments: &[Assessment], total: usize, skipped: usize, offline: boo
              add it to an --allowlist file."
         );
     }
+}
+
+/// Machine-readable report for CI: one JSON object with per-dependency
+/// findings and a summary. Exit code semantics are unchanged.
+fn report_json(assessments: &[Assessment], total: usize, skipped: usize, offline: bool) {
+    let dependencies: Vec<Value> = assessments
+        .iter()
+        .map(|a| {
+            let findings: Vec<Value> = a
+                .findings
+                .iter()
+                .map(|f| match f {
+                    Finding::Blocked(m) => {
+                        serde_json::json!({"level": "blocked", "message": m})
+                    }
+                    Finding::Warning(m) => {
+                        serde_json::json!({"level": "warning", "message": m})
+                    }
+                })
+                .collect();
+            serde_json::json!({
+                "ecosystem": a.dependency.ecosystem.label(),
+                "name": a.dependency.name,
+                "source": a.dependency.source.display().to_string(),
+                "blocked": a.is_blocked(),
+                "findings": findings,
+            })
+        })
+        .collect();
+    let blocked = assessments.iter().filter(|a| a.is_blocked()).count();
+    let warned = assessments
+        .iter()
+        .filter(|a| !a.is_blocked() && !a.findings.is_empty())
+        .count();
+    let out = serde_json::json!({
+        "tool": "slop-guard",
+        "offline": offline,
+        "summary": {
+            "checked": total,
+            "blocked": blocked,
+            "warnings": warned,
+            "allowlisted": skipped,
+        },
+        "dependencies": dependencies,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).expect("JSON report serializes")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -290,6 +352,34 @@ fn fetch_registry_info(
             Ok(Some(RegistryInfo {
                 age_days: earliest.and_then(age_days_from_iso_date),
                 downloads: None, // PyPI does not publish download counts here.
+            }))
+        }
+        Ecosystem::Go => {
+            // Module proxy: /<module>/@latest returns version + time.
+            // Uppercase letters in module paths are !-escaped.
+            let escaped: String = name
+                .chars()
+                .flat_map(|c| {
+                    if c.is_ascii_uppercase() {
+                        vec!['!', c.to_ascii_lowercase()]
+                    } else {
+                        vec![c]
+                    }
+                })
+                .collect();
+            let Some(json) = get_json(
+                client,
+                &format!("https://proxy.golang.org/{escaped}/@latest"),
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(RegistryInfo {
+                age_days: json
+                    .get("Time")
+                    .and_then(Value::as_str)
+                    .and_then(age_days_from_iso_date),
+                downloads: None, // The module proxy publishes no counts.
             }))
         }
         Ecosystem::Crates => {

@@ -58,7 +58,7 @@ flowchart TB
 
 ## Verification
 
-33/33 workspace tests (unit + CLI integration per crate), `cargo clippy
+44/44 workspace tests (unit + CLI integration per crate), `cargo clippy
 --all-targets --workspace -- -D warnings` clean, rustfmt clean, docs build
 with `-D warnings`. CI runs on Linux/macOS/Windows; release archives for
 Linux x86_64, macOS arm64/x86_64 and Windows are built on `v*` tags.

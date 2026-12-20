@@ -81,3 +81,32 @@ fn allowlist_suppresses_internal_packages() {
     assert!(stdout.contains("1 allowlisted"), "stdout: {stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn go_mod_scanned_and_json_format_works() {
+    let dir = fixture_dir("gomod");
+    std::fs::write(
+        dir.join("go.mod"),
+        "module example.com/app\n\nrequire (\n\tgithub.com/spf13/cobraa v1.0.0\n\tgithub.com/gin-gonic/gin v1.9.1\n)\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_slop-guard"))
+        .arg("check")
+        .arg(&dir)
+        .args(["--offline", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("stdout is JSON");
+    assert_eq!(report["summary"]["checked"], 2);
+    assert_eq!(report["summary"]["blocked"], 1);
+    let blocked: Vec<&serde_json::Value> = report["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["blocked"] == true)
+        .collect();
+    assert_eq!(blocked[0]["ecosystem"], "go");
+    assert_eq!(blocked[0]["name"], "github.com/spf13/cobraa");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,2 @@
+# pii-shield patterns file: CATEGORY=regex per line
+EMPLOYEE_ID=EMP-\d{5}

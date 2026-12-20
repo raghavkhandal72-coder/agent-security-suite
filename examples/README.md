@@ -82,4 +82,30 @@ slop-guard: checked 2 dependencies (offline heuristics) — 0 blocked, 0 warning
 ```
 
 Without `--offline`, slop-guard also checks registry existence, package age
-and download counts (npm / PyPI / crates.io).
+and download counts (npm / PyPI / crates.io / Go module proxy).
+
+Go modules and the JSON report (real output, trimmed):
+
+```console
+$ slop-guard check --offline --format json examples/go.mod
+{
+  "dependencies": [
+    { "blocked": false, "ecosystem": "go", "findings": [],
+      "name": "github.com/gin-gonic/gin", "source": "examples/go.mod" },
+    { "blocked": true, "ecosystem": "go",
+      "findings": [{ "level": "blocked",
+        "message": "possible typosquat of popular go package `cobra`" }],
+      "name": "github.com/spf13/cobraa", "source": "examples/go.mod" }
+  ],
+  "offline": true,
+  "summary": { "allowlisted": 0, "blocked": 1, "checked": 2, "warnings": 0 },
+  "tool": "slop-guard"
+}
+# exit code 1
+```
+
+More recipes: `mcp-lock diff --old old.json --new new.json` shows
+field-level tool changes before re-locking; `pii-shield filter
+--patterns-file examples/patterns.txt --stats` redacts internal ids
+with named placeholders; `env-ghost check` verifies secrets exist
+without printing them.
