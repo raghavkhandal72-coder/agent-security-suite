@@ -3,7 +3,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -60,6 +59,7 @@ jobs:
             agent-security-suite-*.zip
           if-no-files-found: error
 
+
   release:
     name: Publish GitHub Release
     needs: [build]
@@ -67,6 +67,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write # publish SLSA build-provenance attestation
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -78,6 +80,13 @@ jobs:
           cd artifacts
           sha256sum agent-security-suite-* > SHA256SUMS
           cat SHA256SUMS
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2 # pin to full SHA before relying on it
+        with:
+          subject-path: |
+            artifacts/agent-security-suite-*.tar.gz
+            artifacts/agent-security-suite-*.zip
+            artifacts/SHA256SUMS
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
         with:
