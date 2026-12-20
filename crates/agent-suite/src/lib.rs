@@ -87,19 +87,45 @@ pub struct LoadOptions {
     pub lock: Option<PathBuf>,
 }
 
+/// NO_COLOR (https://no-color.org): any value disables TUI colors.
+fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some()
+}
+fn style_fg(c: Color) -> Style {
+    if no_color() {
+        Style::default()
+    } else {
+        Style::default().fg(c)
+    }
+}
+fn style_bg(c: Color) -> Style {
+    if no_color() {
+        Style::default()
+    } else {
+        Style::default().bg(c)
+    }
+}
+fn style_fg_bg(fg: Color, bg: Color) -> Style {
+    if no_color() {
+        Style::default()
+    } else {
+        Style::default().fg(fg).bg(bg)
+    }
+}
+
 fn heading(text: &str) -> Line<'static> {
     Line::from(Span::styled(
         text.to_owned(),
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        style_fg(ACCENT).add_modifier(Modifier::BOLD),
     ))
 }
 
 fn plain(text: String) -> Line<'static> {
-    Line::from(Span::styled(text, Style::default().fg(FG)))
+    Line::from(Span::styled(text, style_fg(FG)))
 }
 
 fn colored(text: String, color: Color) -> Line<'static> {
-    Line::from(Span::styled(text, Style::default().fg(color)))
+    Line::from(Span::styled(text, style_fg(color)))
 }
 
 /// Load findings, lockfile, policy, and audit log from disk.
@@ -433,14 +459,14 @@ impl App {
 fn pane_block(title: String, focused: bool) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(if focused { ACCENT } else { MUTED }))
+        .border_style(style_fg(if focused { ACCENT } else { MUTED }))
         .title(Span::styled(
             title,
             Style::default()
                 .fg(if focused { ACCENT } else { MUTED })
                 .add_modifier(Modifier::BOLD),
         ))
-        .style(Style::default().bg(BG).fg(FG))
+        .style(style_fg_bg(FG, BG))
 }
 
 pub fn render(frame: &mut Frame, app: &App) {
@@ -468,7 +494,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         )
     };
     frame.render_widget(
-        Paragraph::new(bar).style(Style::default().bg(SELECTED_BG).fg(MUTED)),
+        Paragraph::new(bar).style(style_fg_bg(MUTED, SELECTED_BG)),
         rows[1],
     );
 }
@@ -482,19 +508,19 @@ fn render_left(frame: &mut Frame, app: &App, area: Rect) {
             let item = &app.dashboard.items[idx];
             let marker = if row == app.selected { "▸ " } else { "  " };
             let style = if row == app.selected {
-                Style::default().bg(SELECTED_BG)
+                style_bg(SELECTED_BG)
             } else {
                 Style::default()
             };
             ListItem::new(Line::from(vec![
-                Span::styled(marker, Style::default().fg(ACCENT)),
+                Span::styled(marker, style_fg(ACCENT)),
                 Span::styled(
                     format!("[{}] ", item.severity.label()),
                     Style::default()
                         .fg(item.severity.color())
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(item.title.clone(), Style::default().fg(FG)),
+                Span::styled(item.title.clone(), style_fg(FG)),
             ]))
             .style(style)
         })

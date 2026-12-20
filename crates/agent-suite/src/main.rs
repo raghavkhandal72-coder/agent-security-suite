@@ -45,6 +45,9 @@ enum Command {
     },
     /// Health check: binaries on PATH, policy.toml, mcp.lock,
     /// audit chain, keychain. Exits nonzero on failures.
+    /// 30-second demo: inspect a bundled sample project (typosquat
+    /// dependency + policy) and print findings. Exit 0.
+    Demo,
     Doctor {
         /// Project directory to inspect.
         #[arg(default_value = ".")]
@@ -86,6 +89,7 @@ fn main() -> Result<()> {
             audit_log,
             lock,
         }),
+        Command::Demo => run_demo(),
         Command::Doctor {
             path,
             policy,
@@ -134,5 +138,31 @@ fn run_tui(opts: LoadOptions) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn run_demo() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("agent-suite-demo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("requirements.txt"),
+        "requests==2.32.0\nreqeusts==2.32.0\n",
+    )?;
+    println!("agent-suite demo — sample project with a typosquat dependency\n");
+    let dash = load(&LoadOptions {
+        path: dir.clone(),
+        policy: None,
+        audit_log: None,
+        lock: None,
+    });
+    for item in &dash.items {
+        println!("[{:?}] {}", item.severity, item.title);
+        for (line, removal) in &item.diff {
+            println!("  {} {line}", if *removal { "-" } else { "+" });
+        }
+    }
+    println!("\n{}", dash.summary);
+    println!("Try it:  agent-suite tui .   |   agent-suite doctor .");
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
