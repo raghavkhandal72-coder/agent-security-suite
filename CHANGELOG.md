@@ -7,6 +7,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Unified `policy.toml` Policy-as-Code (`crates/suite-policy`, minimal
+  TOML-subset parser, unknown keys rejected): `[mcp_lock]`
+  block_schema_changes/allow_added/allow_removed, `[pii_shield]`
+  redact categories + patterns_file, `[slop_guard]`
+  min_package_age_days/min_downloads/warn_only/offline/allowlist,
+  `[audit] log_path`. Every tool takes `--policy`; CLI flags override.
+  Example in `policy.example.toml`.
+- Hash-chained tamper-evident audit log shared by all four tools
+  (`--audit-log PATH`, JSONL, SHA-256 prev-hash chain; counts/names
+  only, never secret values or raw PII) plus
+  `mcp-lock audit-verify --audit-log PATH` chain validation.
+  `env-ghost` audit entries (incl. `ENV_GHOST_AUDIT_LOG`) are now
+  hash-chained too.
+- `.pre-commit-hooks.yaml` — slop-guard as a pre-commit hook.
+- Threat Model & Non-Goals section in README.
+- Test suite grown 44 → 51 tests.
 - `mcp-lock diff --old before.json --new after.json` — human-readable
   field-level tool diff (description text, schema properties
   added/removed, type and required-set changes), exit 2 on any change;
@@ -21,7 +37,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `slop-guard`: `go.mod` support (module-path parsing, final-segment
   typosquat checks, `proxy.golang.org` existence/age in online mode)
   and `--format json` machine-readable report.
-- Test suite grown 33 → 44 tests.
 - Project logo, architecture documentation, worked examples, release /
   CodeQL / OpenSSF Scorecard workflows, `CITATION.cff`, `CODEOWNERS`.
 

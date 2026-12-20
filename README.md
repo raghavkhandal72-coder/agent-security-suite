@@ -11,7 +11,7 @@
 [![Rust 1.75+](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#install)
 
-*44/44 tests passing · single binaries · no account, no cloud, no telemetry*
+*51/51 tests passing · single binaries · no account, no cloud, no telemetry*
 
 </div>
 
@@ -280,6 +280,93 @@ internal packages need an `--allowlist` entry.
 
 ---
 
+## Unified policy.toml + tamper-evident audit log
+
+One Policy-as-Code file configures the whole suite for a team; CLI flags
+always override it, and unknown keys are rejected so typos fail loudly.
+Start from [`policy.example.toml`](policy.example.toml):
+
+```toml
+[mcp_lock]
+block_schema_changes = true   # false = warn-only during rollout
+allow_added = false
+
+[pii_shield]
+redact = ["SECRET", "EMAIL", "CARD", "PHONE", "IBAN"]
+
+[slop_guard]
+min_package_age_days = 30     # warn on brand-new packages
+warn_only = false
+
+[audit]
+log_path = "audit.jsonl"
+```
+
+Every tool accepts `--policy policy.toml` and `--audit-log PATH`. Audit
+entries are **hash-chained** JSON Lines —
+`{ts, tool, event, details, prev_hash, hash}` with
+`hash = SHA256(prev_hash + canonical entry)` — so editing, deleting, or
+reordering history breaks the chain. Details contain counts and names
+only, never secret values or raw PII. Real run:
+
+```console
+$ mcp-lock verify --lock mcp.lock --tools-file tools.json --policy policy.toml
+mcp-lock: OK — 2 tool(s) match the lockfile
+$ echo "mail jane@example.com or call 555-123-4567" | pii-shield filter --policy policy.toml
+mail <EMAIL_1> or call <PHONE_1>
+$ slop-guard check proj --offline --policy policy.toml
+[BLOCKED] npm:expres — possible typosquat of popular npm package `express` (in proj/package.json)
+slop-guard: checked 2 dependencies (offline heuristics) — 1 blocked, 0 warning(s), 0 allowlisted
+$ mcp-lock audit-verify --audit-log audit.jsonl
+audit log OK — 3 entries hash-chained, no tampering detected
+```
+
+`slop-guard` also ships as a pre-commit hook
+([`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml), needs the binary on
+PATH):
+
+```yaml
+- repo: https://github.com/raghavkhandal72-coder/agent-security-suite
+  rev: v0.1.0
+  hooks:
+    - id: slop-guard
+```
+
+## Threat model & non-goals
+
+**What this blocks**
+
+- MCP servers silently mutating tool descriptions/schemas after you
+  approved them (rug-pulls) — `mcp-lock` verify/proxy, optionally
+  warn-only via policy during rollouts.
+- Common secret/PII shapes (API keys, JWTs, PEM blocks, emails, Luhn-valid
+  cards, mod-97-valid IBANs, phones, your custom patterns) leaving the
+  machine inside LLM request bodies — `pii-shield`.
+- `.env` files sitting on disk in repos and backups — `env-ghost` injects
+  from the OS keychain into the child process only.
+- AI-hallucinated / typosquatted package names and brand-new packages at
+  install time — `slop-guard` heuristics + registry age/existence checks.
+- After-the-fact tampering with the suite's own audit history —
+  hash-chained log + `audit-verify`.
+
+**What this does NOT block (honest non-goals)**
+
+- A malicious MCP server whose *original* tools were already dangerous —
+  locking pins what you approved; review before first lock (`mcp-lock diff`).
+- Novel secret formats or free-form sensitive text — redaction is
+  pattern-based, not a DLP guarantee. Headers are forwarded untouched.
+- A compromised local machine/account: keychain, audit log, and policy
+  file are only as trustworthy as the OS account holding them. The audit
+  chain detects tampering; it cannot prevent deletion of the whole file
+  (ship it to append-only storage for that).
+- Typosquats of obscure packages offline — popular-package lists are
+  curated shortlists; online age/existence checks cover the rest.
+- Supply-chain attacks *inside* a legitimate, established package
+  (maintainer takeover, malicious release) — that needs provenance/SLSA
+  verification, which is out of scope here.
+
+---
+
 ## Install
 
 ```sh
@@ -299,13 +386,14 @@ by the release workflow on `v*` tags — verify the checksum before running.
 
 ## Proof
 
-**44/44 tests passing** (`cargo test --workspace`), clippy clean with
+**51/51 tests passing** (`cargo test --workspace`), clippy clean with
 `-D warnings`, fmt checked — in CI on Linux/macOS/Windows. Per crate:
-mcp-lock 10 (canonical hashing, lock→verify→mutated-description blocked,
-field-level diff), pii-shield 11 (placeholder stability, restore
+suite-policy 4 (policy parsing, audit chain + tamper detection),
+mcp-lock 11 (canonical hashing, lock→verify→mutated-description blocked,
+field-level diff), pii-shield 12 (placeholder stability, restore
 round-trip, Luhn + IBAN mod-97 gates, patterns file),
 env-ghost 12 (injection into child only, exit-code propagation,
-check-without-printing, audit log), slop-guard 11 (typosquats blocked
+check-without-printing, audit log), slop-guard 12 (typosquats blocked
 offline incl. go.mod, allowlist suppression, JSON report). Extra smoke tests beyond the suite: `mcp-lock
 proxy` blocking a mutated description live, `pii-shield serve` redacting
 against a local echo upstream, `slop-guard` online mode blocking a

@@ -5,6 +5,7 @@ members = [
     "crates/pii-shield",
     "crates/env-ghost",
     "crates/slop-guard",
+    "crates/suite-policy",
 ]
 
 [workspace.package]
