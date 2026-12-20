@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
 use mcp_lock::{check_tools_response, detailed_diff, extract_tools, Lockfile};
+use suite_policy::{append_audit_opt, resolve_audit_path, verify_chain, Policy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -65,6 +66,12 @@ enum Cmd {
         /// Tolerate tools removed since locking (changed tools still fail).
         #[arg(long)]
         allow_removed: bool,
+        /// Unified policy.toml (CLI flags override policy values).
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Append a hash-chained audit entry to this JSONL file.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
@@ -82,6 +89,15 @@ enum Cmd {
         /// New tools/list payload JSON.
         #[arg(long)]
         new: PathBuf,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+    },
+    /// Validate a hash-chained audit log (tamper detection).
+    AuditVerify {
+        #[arg(long)]
+        audit_log: PathBuf,
     },
     /// Transparent stdio proxy that blocks tool-list rug-pulls live.
     Proxy {
@@ -122,27 +138,85 @@ async fn main() -> Result<()> {
             tools_file,
             allow_added,
             allow_removed,
+            policy,
+            audit_log,
             server,
         } => {
+            let policy = Policy::load_opt(policy.as_deref())?;
+            let audit_path = resolve_audit_path(audit_log, &policy);
+            let allow_added = allow_added || policy.mcp_lock.allow_added.unwrap_or(false);
+            let allow_removed = allow_removed || policy.mcp_lock.allow_removed.unwrap_or(false);
+            let block = policy.mcp_lock.block_schema_changes.unwrap_or(true);
             let lock = read_lockfile(&lock)?;
             let tools = load_tools(tools_file.as_deref(), &server).await?;
             let diff = lock.diff(&tools)?.tolerating(allow_added, allow_removed);
             if diff.is_empty() {
+                append_audit_opt(
+                    audit_path.as_deref(),
+                    "mcp-lock",
+                    "verify_ok",
+                    json!({"tools": lock.tools.len()}),
+                )?;
                 eprintln!(
                     "mcp-lock: OK — {} tool(s) match the lockfile",
                     lock.tools.len()
                 );
                 Ok(())
             } else {
+                append_audit_opt(
+                    audit_path.as_deref(),
+                    "mcp-lock",
+                    if block {
+                        "verify_blocked"
+                    } else {
+                        "verify_warned"
+                    },
+                    json!({
+                        "added": diff.added,
+                        "removed": diff.removed,
+                        "changed": diff.changed,
+                    }),
+                )?;
                 eprintln!("mcp-lock: TOOL SCHEMA MISMATCH — possible rug-pull:\n{diff}");
                 eprintln!("Review it with `mcp-lock diff --old <before.json> --new <after.json>`; if legitimate, re-run `mcp-lock lock` to accept it.");
-                std::process::exit(2);
+                if block {
+                    std::process::exit(2);
+                }
+                eprintln!(
+                    "mcp-lock: policy block_schema_changes=false — warning only, not blocking"
+                );
+                Ok(())
             }
         }
-        Cmd::Diff { old, new } => {
+        Cmd::AuditVerify { audit_log } => {
+            let count = verify_chain(&audit_log)?;
+            println!(
+                "audit log OK — {count} entr{} hash-chained, no tampering detected",
+                if count == 1 { "y" } else { "ies" }
+            );
+            Ok(())
+        }
+        Cmd::Diff {
+            old,
+            new,
+            policy,
+            audit_log,
+        } => {
+            let policy = Policy::load_opt(policy.as_deref())?;
+            let audit_path = resolve_audit_path(audit_log, &policy);
             let old_tools = load_tools(Some(&old), &[]).await?;
             let new_tools = load_tools(Some(&new), &[]).await?;
             let (added, removed, changed) = detailed_diff(&old_tools, &new_tools)?;
+            append_audit_opt(
+                audit_path.as_deref(),
+                "mcp-lock",
+                "diff",
+                json!({
+                    "added": added,
+                    "removed": removed,
+                    "changed": changed.iter().map(|c| &c.name).collect::<Vec<_>>(),
+                }),
+            )?;
             if added.is_empty() && removed.is_empty() && changed.is_empty() {
                 println!("mcp-lock diff: no tool changes");
                 return Ok(());

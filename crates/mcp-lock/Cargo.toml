@@ -9,6 +9,7 @@ homepage.workspace = true
 description = "Lockfile for MCP tool schemas — blocks silent tool-description rug-pulls"
 
 [dependencies]
+suite-policy = { path = "../suite-policy" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
