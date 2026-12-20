@@ -262,7 +262,7 @@ register those names with malicious code. `slop-guard` scans manifests
 before install and blocks the suspicious ones:
 
 ```sh
-slop-guard check .                      # package.json, requirements.txt, Cargo.toml, go.mod (recursive)
+slop-guard check .                      # package.json, requirements.txt, Cargo.toml, go.mod, Package.swift/.resolved (recursive)
 slop-guard check . --offline            # heuristics only, no registry calls
 slop-guard check . --allowlist allow.txt --min-age-days 30
 slop-guard check . --format json        # machine-readable report for CI
@@ -278,6 +278,16 @@ a summary object for CI tooling (exit codes unchanged). Blocked
 packages exit non-zero, so it can gate CI or a pre-install hook. Network
 failures degrade to warnings; a package the registry definitively doesn't
 have is blocked.
+
+**Swift Package Manager:** `Package.swift` and `Package.resolved`
+(v1 and v2/v3 layouts) are scanned too. Beyond name typosquats
+(`Alamofir` → `Alamofire`), slop-guard checks that well-known Swift
+packages come from their canonical GitHub owner (e.g. `swift-nio`
+must be `apple/swift-nio`) — the classic hallucinated-URL attack —
+and warns on dependencies pinned to a moving `branch:` instead of a
+version. Local `.package(path:)` dependencies are skipped. SwiftPM
+has no central registry, so online existence/age checks don't apply;
+Swift findings are heuristic-only and say so.
 
 **Limitations:** the popular-package lists are curated shortlists, not
 registry mirrors, so typosquats of less-famous packages rely on the

@@ -148,3 +148,28 @@ fn policy_warn_only_and_audit_log() {
     assert!(log.contains("npm:expres"), "audit log: {log}");
     assert!(log.contains("\"warn_only\":true"));
 }
+
+#[test]
+fn swift_package_manager_scanned() {
+    let dir = fixture_dir("swift");
+    std::fs::write(
+        dir.join("Package.swift"),
+        r#"// swift-tools-version:5.9
+        let package = Package(name: "App", dependencies: [
+            .package(url: "https://github.com/Alamofire/Alamofire", from: "5.8.0"),
+            .package(url: "https://github.com/evil/Alamofir", from: "1.0.0"),
+            .package(url: "https://github.com/not-apple/swift-nio", from: "2.0.0"),
+            .package(url: "https://github.com/vapor/vapor", branch: "main"),
+            .package(path: "../LocalKit"),
+        ])"#,
+    )
+    .unwrap();
+    let (ok, stdout) = check(&dir, &["--format", "json"]);
+    assert!(!ok, "typosquat + wrong owner must block: {stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert_eq!(report["summary"]["checked"], 4);
+    assert_eq!(report["summary"]["blocked"], 2);
+    assert!(stdout.contains("\"ecosystem\": \"swift\"") || stdout.contains("swift"));
+    assert!(stdout.contains("branch"), "branch warning: {stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

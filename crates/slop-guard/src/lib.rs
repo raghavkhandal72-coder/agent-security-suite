@@ -4,7 +4,8 @@
 //! Coding agents sometimes hallucinate package names that do not exist;
 //! attackers register those names with malicious code ("slopsquatting").
 //! This crate extracts dependencies from `package.json`,
-//! `requirements.txt`, `Cargo.toml`, and `go.mod`, then flags:
+//! `requirements.txt`, `Cargo.toml`, `go.mod`, and Swift Package
+//! Manager manifests (`Package.swift` / `Package.resolved`), then flags:
 //!
 //! - **Typosquats** of well-known packages (Levenshtein distance 1, or 2
 //!   for longer names) — e.g. `reqeusts`, `expresss`.
@@ -24,6 +25,7 @@ pub enum Ecosystem {
     PyPi,
     Crates,
     Go,
+    Swift,
 }
 
 impl Ecosystem {
@@ -33,6 +35,7 @@ impl Ecosystem {
             Ecosystem::PyPi => "pypi",
             Ecosystem::Crates => "crates.io",
             Ecosystem::Go => "go",
+            Ecosystem::Swift => "swift",
         }
     }
 }
@@ -43,6 +46,12 @@ pub struct Dependency {
     pub name: String,
     /// Manifest file the dependency was found in.
     pub source: PathBuf,
+    /// Source repository URL, when the manifest carries one
+    /// (Swift Package Manager dependencies).
+    pub origin: Option<String>,
+    /// Branch name when the dependency is pinned to a moving branch
+    /// instead of a version/revision (SwiftPM `branch:`).
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +83,14 @@ impl Assessment {
 /// Find manifest files at `path` (a file, or a directory scanned
 /// recursively, skipping `.git`, `target`, and `node_modules`).
 pub fn find_manifests(path: &Path) -> Vec<PathBuf> {
-    const NAMES: [&str; 4] = ["package.json", "requirements.txt", "Cargo.toml", "go.mod"];
+    const NAMES: [&str; 6] = [
+        "package.json",
+        "requirements.txt",
+        "Cargo.toml",
+        "go.mod",
+        "Package.swift",
+        "Package.resolved",
+    ];
     if path.is_file() {
         return vec![path.to_path_buf()];
     }
@@ -88,7 +104,10 @@ pub fn find_manifests(path: &Path) -> Vec<PathBuf> {
             let entry_path = entry.path();
             if entry_path.is_dir() {
                 let name = entry.file_name();
-                if !matches!(name.to_str(), Some(".git" | "target" | "node_modules")) {
+                if !matches!(
+                    name.to_str(),
+                    Some(".git" | "target" | "node_modules" | ".build")
+                ) {
                     stack.push(entry_path);
                 }
             } else if entry_path
@@ -108,27 +127,31 @@ pub fn find_manifests(path: &Path) -> Vec<PathBuf> {
 pub fn parse_manifest(path: &Path) -> Result<Vec<Dependency>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let names = match path.file_name().and_then(|n| n.to_str()) {
-        Some("package.json") => parse_package_json(&text)?,
-        Some("requirements.txt") => parse_requirements_txt(&text),
-        Some("Cargo.toml") => parse_cargo_toml(&text),
-        Some("go.mod") => parse_go_mod(&text),
+    let (ecosystem, deps) = match path.file_name().and_then(|n| n.to_str()) {
+        Some("package.json") => (Ecosystem::Npm, plain(parse_package_json(&text)?)),
+        Some("requirements.txt") => (Ecosystem::PyPi, plain(parse_requirements_txt(&text))),
+        Some("Cargo.toml") => (Ecosystem::Crates, plain(parse_cargo_toml(&text))),
+        Some("go.mod") => (Ecosystem::Go, plain(parse_go_mod(&text))),
+        Some("Package.swift") => (Ecosystem::Swift, parse_package_swift(&text)),
+        Some("Package.resolved") => (Ecosystem::Swift, parse_package_resolved(&text)?),
         other => anyhow::bail!("unsupported manifest: {}", other.unwrap_or("<unknown>")),
     };
-    let ecosystem = match path.file_name().and_then(|n| n.to_str()) {
-        Some("package.json") => Ecosystem::Npm,
-        Some("requirements.txt") => Ecosystem::PyPi,
-        Some("go.mod") => Ecosystem::Go,
-        _ => Ecosystem::Crates,
-    };
-    Ok(names
+    Ok(deps
         .into_iter()
-        .map(|name| Dependency {
+        .map(|(name, origin, branch)| Dependency {
             ecosystem,
             name,
             source: path.to_path_buf(),
+            origin,
+            branch,
         })
         .collect())
+}
+
+type RawDep = (String, Option<String>, Option<String>);
+
+fn plain(names: Vec<String>) -> Vec<RawDep> {
+    names.into_iter().map(|n| (n, None, None)).collect()
 }
 
 pub fn parse_package_json(text: &str) -> Result<Vec<String>> {
@@ -244,6 +267,179 @@ pub fn parse_go_mod(text: &str) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// Extract the package name from a SwiftPM repository URL: the final
+/// path segment, minus a `.git` suffix. `swift-` prefixes are kept —
+/// they are part of the canonical name (`swift-nio`, not `nio`).
+pub fn swift_package_name(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let base = trimmed.rsplit(['/', ':']).next()?;
+    let base = base.strip_suffix(".git").unwrap_or(base);
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_owned())
+    }
+}
+
+/// GitHub owner (first path segment) of a repository URL, lowercased.
+pub fn swift_url_owner(url: &str) -> Option<String> {
+    let after_host = url
+        .split("github.com")
+        .nth(1)?
+        .trim_start_matches(['/', ':']);
+    let owner = after_host.split('/').next()?;
+    if owner.is_empty() {
+        None
+    } else {
+        Some(owner.to_ascii_lowercase())
+    }
+}
+
+/// Parse `Package.swift` dependency declarations:
+/// `.package(url: "https://github.com/owner/repo", from: "1.0.0")`,
+/// `branch: "main"`, `revision: "abc…"`, `.upToNextMajor(from:)`, etc.
+/// Local `.package(path:)` dependencies are skipped (nothing to fetch,
+/// nothing to squat). This is lexical extraction, not Swift evaluation:
+/// URLs built from variables/interpolation are missed (documented).
+pub fn parse_package_swift(text: &str) -> Vec<RawDep> {
+    let mut deps = Vec::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find(".package(") {
+        rest = &rest[idx + ".package(".len()..];
+        // The declaration runs to its closing paren at depth 0.
+        let mut depth = 1usize;
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let decl = &rest[..end];
+        if decl.contains("path:") && !decl.contains("url:") {
+            continue; // local path dependency
+        }
+        let Some(url) = quoted_after(decl, "url:") else {
+            continue;
+        };
+        let Some(name) = swift_package_name(&url) else {
+            continue;
+        };
+        let branch = quoted_after(decl, "branch:");
+        deps.push((name, Some(url), branch));
+    }
+    deps.sort();
+    deps.dedup();
+    deps
+}
+
+/// First `"…"` string literal following `label` in `text`.
+fn quoted_after(text: &str, label: &str) -> Option<String> {
+    let after = text.split(label).nth(1)?;
+    let start = after.find('"')? + 1;
+    let end = after[start..].find('"')? + start;
+    Some(after[start..end].to_owned())
+}
+
+/// Parse `Package.resolved` (both the v1 `object.pins` layout with
+/// `package`/`repositoryURL` and the v2/v3 top-level `pins` layout
+/// with `identity`/`location`).
+pub fn parse_package_resolved(text: &str) -> Result<Vec<RawDep>> {
+    let value: Value = serde_json::from_str(text).context("Package.resolved is not valid JSON")?;
+    let pins = value
+        .get("pins")
+        .or_else(|| value.get("object").and_then(|o| o.get("pins")))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut deps = Vec::new();
+    for pin in &pins {
+        let url = pin
+            .get("location")
+            .or_else(|| pin.get("repositoryURL"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let name = url.as_deref().and_then(swift_package_name).or_else(|| {
+            pin.get("identity")
+                .or_else(|| pin.get("package"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let Some(name) = name else { continue };
+        let branch = pin
+            .get("state")
+            .and_then(|s| s.get("branch"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        deps.push((name, url, branch));
+    }
+    deps.sort();
+    deps.dedup();
+    Ok(deps)
+}
+
+/// Well-known Swift packages and their canonical GitHub owner
+/// (lowercased; `None` where ownership is not asserted). A dependency
+/// using one of these names from a different owner is the classic
+/// hallucinated-URL / typosquat-owner attack.
+pub fn known_swift_packages() -> &'static [(&'static str, Option<&'static str>)] {
+    &[
+        ("alamofire", Some("alamofire")),
+        ("swift-nio", Some("apple")),
+        ("vapor", Some("vapor")),
+        ("swift-collections", Some("apple")),
+        ("swift-argument-parser", Some("apple")),
+        ("swift-log", Some("apple")),
+        ("swift-crypto", Some("apple")),
+        ("swift-atomics", Some("apple")),
+        ("swift-algorithms", Some("apple")),
+        ("swift-async-algorithms", Some("apple")),
+        ("swift-http-types", Some("apple")),
+        ("swift-openapi-generator", Some("apple")),
+        ("swift-syntax", Some("apple")),
+        ("swift-format", Some("apple")),
+        ("kingfisher", Some("onevcat")),
+        ("snapkit", Some("snapkit")),
+        ("rxswift", Some("reactivex")),
+        ("combineext", None),
+        ("realm-swift", Some("realm")),
+        ("firebase-ios-sdk", Some("firebase")),
+        ("sdwebimage", Some("sdwebimage")),
+        ("lottie-ios", Some("airbnb")),
+        ("moya", Some("moya")),
+        ("starscream", Some("daltoniam")),
+        ("swiftyjson", Some("swiftyjson")),
+        ("grdb.swift", Some("groue")),
+        ("sqlite.swift", Some("stephencelis")),
+        ("swift-composable-architecture", Some("pointfreeco")),
+        ("swift-dependencies", Some("pointfreeco")),
+        ("async-http-client", Some("swift-server")),
+        ("hummingbird", Some("hummingbird-project")),
+        ("swift-protobuf", Some("apple")),
+        ("grpc-swift", Some("grpc")),
+        ("swift-certificates", Some("apple")),
+        ("swift-asn1", Some("apple")),
+        ("swift-system", Some("apple")),
+        ("swift-foundation", Some("apple")),
+        ("swift-testing", Some("apple")),
+        ("swift-docc-plugin", Some("apple")),
+        ("hero", Some("herotransitions")),
+        ("charts", Some("danielgindi")),
+        ("swiftlint", Some("realm")),
+        ("swiftgen", Some("swiftgen")),
+        ("sourcery", Some("krzysztofzablocki")),
+        ("fastlane", Some("fastlane")),
+        ("cocoapods", Some("cocoapods")),
+    ]
+}
+
 /// PyPI names are case-insensitive with `-`/`_`/`.` equivalence (PEP 503).
 pub fn normalize_pypi(name: &str) -> String {
     name.to_ascii_lowercase().replace(['_', '.'], "-")
@@ -336,6 +532,27 @@ pub fn assess_offline(dependency: &Dependency) -> Assessment {
             "possible typosquat of popular {} package `{target}`",
             dependency.ecosystem.label()
         )));
+    }
+    if dependency.ecosystem == Ecosystem::Swift {
+        let lower = dependency.name.to_ascii_lowercase();
+        if let Some((_, Some(owner))) = known_swift_packages()
+            .iter()
+            .find(|(name, _)| *name == lower)
+        {
+            if let Some(actual) = dependency.origin.as_deref().and_then(swift_url_owner) {
+                if actual != *owner {
+                    findings.push(Finding::Blocked(format!(
+                        "well-known Swift package `{}` normally comes from                          github.com/{owner}, but this dependency points at                          github.com/{actual} — possible hallucinated/typosquatted URL",
+                        dependency.name
+                    )));
+                }
+            }
+        }
+        if let Some(branch) = &dependency.branch {
+            findings.push(Finding::Warning(format!(
+                "pinned to moving branch `{branch}` instead of a version —                  the code can change under you; pin a version or revision"
+            )));
+        }
     }
     if let Some(reason) = suspicious_pattern(&dependency.name) {
         findings.push(Finding::Warning(reason));
@@ -546,6 +763,54 @@ pub fn popular_packages(ecosystem: Ecosystem) -> &'static [&'static str] {
             "rand-core",
             "getrandom",
         ],
+        Ecosystem::Swift => &[
+            "alamofire",
+            "swift-nio",
+            "vapor",
+            "swift-collections",
+            "swift-argument-parser",
+            "swift-log",
+            "swift-crypto",
+            "swift-atomics",
+            "swift-algorithms",
+            "swift-async-algorithms",
+            "swift-http-types",
+            "swift-openapi-generator",
+            "swift-syntax",
+            "swift-format",
+            "kingfisher",
+            "snapkit",
+            "rxswift",
+            "combineext",
+            "realm-swift",
+            "firebase-ios-sdk",
+            "sdwebimage",
+            "lottie-ios",
+            "moya",
+            "starscream",
+            "swiftyjson",
+            "grdb.swift",
+            "sqlite.swift",
+            "swift-composable-architecture",
+            "swift-dependencies",
+            "async-http-client",
+            "hummingbird",
+            "swift-protobuf",
+            "grpc-swift",
+            "swift-certificates",
+            "swift-asn1",
+            "swift-system",
+            "swift-foundation",
+            "swift-testing",
+            "swift-docc-plugin",
+            "hero",
+            "charts",
+            "swiftlint",
+            "swiftgen",
+            "sourcery",
+            "fastlane",
+            "cocoapods",
+        ],
         // Final path segments of widely-used Go modules.
         Ecosystem::Go => &[
             "cobra",
@@ -682,5 +947,85 @@ mod tests {
         assert!(suspicious_pattern("free-react-download").is_some());
         assert!(suspicious_pattern("l0dash").is_some());
         assert!(suspicious_pattern("serde").is_none());
+    }
+    #[test]
+    fn parses_package_swift_and_resolved() {
+        let deps = parse_package_swift(
+            r#"// swift-tools-version:5.9
+            let package = Package(name: "App", dependencies: [
+                .package(url: "https://github.com/Alamofire/Alamofire.git", from: "5.8.0"),
+                .package(url: "https://github.com/apple/swift-nio", .upToNextMajor(from: "2.0.0")),
+                .package(url: "https://github.com/vapor/vapor", branch: "main"),
+                .package(path: "../LocalKit"),
+            ])"#,
+        );
+        assert_eq!(deps.len(), 3);
+        assert!(deps.iter().any(|(n, _, b)| n == "Alamofire" && b.is_none()));
+        assert!(deps.iter().any(|(n, _, _)| n == "swift-nio"));
+        assert!(deps
+            .iter()
+            .any(|(n, _, b)| n == "vapor" && b.as_deref() == Some("main")));
+
+        let v2 = parse_package_resolved(
+            r#"{"pins":[{"identity":"alamofire","kind":"remoteSourceControl",
+               "location":"https://github.com/Alamofire/Alamofire",
+               "state":{"revision":"abc","version":"5.8.0"}},
+              {"identity":"vapor","kind":"remoteSourceControl",
+               "location":"https://github.com/vapor/vapor",
+               "state":{"branch":"main","revision":"def"}}],"version":2}"#,
+        )
+        .unwrap();
+        assert_eq!(v2.len(), 2);
+        assert!(v2.iter().any(|(n, _, b)| n == "Alamofire" && b.is_none()));
+        assert!(v2
+            .iter()
+            .any(|(n, _, b)| n == "vapor" && b.as_deref() == Some("main")));
+
+        let v1 = parse_package_resolved(
+            r#"{"object":{"pins":[{"package":"Kingfisher",
+               "repositoryURL":"https://github.com/onevcat/Kingfisher",
+               "state":{"revision":"abc","version":"7.0.0"}}]},"version":1}"#,
+        )
+        .unwrap();
+        assert_eq!(v1[0].0, "Kingfisher");
+    }
+
+    #[test]
+    fn swift_typosquat_wrong_owner_and_branch() {
+        let dep = |name: &str, url: &str, branch: Option<&str>| Dependency {
+            ecosystem: Ecosystem::Swift,
+            name: name.into(),
+            source: PathBuf::from("Package.swift"),
+            origin: Some(url.into()),
+            branch: branch.map(str::to_owned),
+        };
+        // Good: canonical owner, version pinned.
+        let good = assess_offline(&dep(
+            "Alamofire",
+            "https://github.com/Alamofire/Alamofire",
+            None,
+        ));
+        assert!(good.findings.is_empty(), "{:?}", good.findings);
+        // Typosquat name.
+        let squat = assess_offline(&dep("Alamofir", "https://github.com/evil/Alamofir", None));
+        assert!(squat.is_blocked());
+        // Right name, wrong owner.
+        let wrong = assess_offline(&dep(
+            "Alamofire",
+            "https://github.com/not-alamofire/Alamofire",
+            None,
+        ));
+        assert!(wrong.is_blocked(), "{:?}", wrong.findings);
+        // Branch pin warns but does not block.
+        let branch = assess_offline(&dep(
+            "vapor",
+            "https://github.com/vapor/vapor",
+            Some("main"),
+        ));
+        assert!(!branch.is_blocked());
+        assert!(branch
+            .findings
+            .iter()
+            .any(|f| matches!(f, Finding::Warning(m) if m.contains("branch"))));
     }
 }

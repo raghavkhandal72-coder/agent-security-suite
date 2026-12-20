@@ -109,7 +109,7 @@ fn main() -> Result<()> {
     let manifests = find_manifests(&path);
     if manifests.is_empty() {
         eprintln!(
-            "slop-guard: no package.json / requirements.txt / Cargo.toml / go.mod found under {}",
+            "slop-guard: no package.json / requirements.txt / Cargo.toml / go.mod / Package.swift / Package.resolved found under {}",
             path.display()
         );
         std::process::exit(2);
@@ -121,7 +121,14 @@ fn main() -> Result<()> {
     }
     // De-duplicate identical (ecosystem, name) pairs.
     let mut seen = BTreeSet::new();
-    dependencies.retain(|d| seen.insert((d.ecosystem, d.name.clone())));
+    dependencies.retain(|d| {
+        seen.insert((
+            d.ecosystem,
+            d.name.clone(),
+            d.origin.clone(),
+            d.branch.clone(),
+        ))
+    });
 
     let client = if offline {
         None
@@ -268,6 +275,8 @@ fn report_json(assessments: &[Assessment], total: usize, skipped: usize, offline
             serde_json::json!({
                 "ecosystem": a.dependency.ecosystem.label(),
                 "name": a.dependency.name,
+                "origin": a.dependency.origin,
+                "branch": a.dependency.branch,
                 "source": a.dependency.source.display().to_string(),
                 "blocked": a.is_blocked(),
                 "findings": findings,
@@ -314,6 +323,16 @@ fn check_registry(
     min_downloads: u64,
     assessment: &mut Assessment,
 ) {
+    if dependency.ecosystem == Ecosystem::Swift {
+        // SwiftPM has no central registry; be honest instead of a
+        // silent pass.
+        assessment.findings.push(Finding::Warning(
+            "SwiftPM has no central registry — existence/age unverified; \
+             offline typosquat/owner heuristics only"
+                .into(),
+        ));
+        return;
+    }
     match fetch_registry_info(client, dependency) {
         Ok(Some(info)) => {
             if let Some(age) = info.age_days {
@@ -429,6 +448,10 @@ fn fetch_registry_info(
                 downloads: None, // The module proxy publishes no counts.
             }))
         }
+        Ecosystem::Swift => Ok(Some(RegistryInfo {
+            age_days: None,
+            downloads: None,
+        })),
         Ecosystem::Crates => {
             let Some(json) = get_json(client, &format!("https://crates.io/api/v1/crates/{name}"))?
             else {
