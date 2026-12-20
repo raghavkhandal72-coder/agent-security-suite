@@ -127,3 +127,61 @@ fn check_verifies_without_printing_values() {
     );
     assert!(!stdout.contains("s3cr3t-value"));
 }
+
+#[test]
+fn import_dry_run_shred_and_gitignore() {
+    let dir = std::env::temp_dir().join(format!(
+        "env-ghost-import-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let env_file = dir.join(".env");
+    std::fs::write(
+        &env_file,
+        "# keys\nexport ENV_GHOST_IMP_ONE=first-value\nENV_GHOST_IMP_TWO=\"quoted value\"\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_env-ghost");
+
+    // Dry-run: lists names, writes nothing, never prints values.
+    let output = Command::new(bin)
+        .args(["import", "--dry-run", "--backend", "env"])
+        .arg(&env_file)
+        .env("ENV_GHOST_CONFIG_DIR", &dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ENV_GHOST_IMP_ONE"), "{stdout}");
+    assert!(!stdout.contains("first-value"), "{stdout}");
+    assert!(env_file.exists());
+
+    // Real import + shred (env backend): file gone, .gitignore added,
+    // registry has names only.
+    let output = Command::new(bin)
+        .args(["import", "--shred", "--backend", "env"])
+        .arg(&env_file)
+        .env("ENV_GHOST_CONFIG_DIR", &dir)
+        .env_remove("ENV_GHOST_IMP_ONE")
+        .env_remove("ENV_GHOST_IMP_TWO")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!env_file.exists(), ".env should be shredded");
+    assert!(std::fs::read_to_string(dir.join(".gitignore"))
+        .unwrap()
+        .contains(".env"));
+    let registry = std::fs::read_to_string(dir.join("registry.json")).unwrap();
+    assert!(registry.contains("ENV_GHOST_IMP_ONE"));
+    assert!(!registry.contains("first-value"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

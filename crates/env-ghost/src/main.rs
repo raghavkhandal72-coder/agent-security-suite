@@ -21,8 +21,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use env_ghost::{
-    audit_log_path, check_secrets, delete_secret, fetch_secret, load_registry, registry_path,
-    save_registry, store_secret, validate_name, Backend,
+    audit_log_path, check_secrets, delete_secret, ensure_gitignored, fetch_secret, import_entries,
+    load_registry, parse_dotenv, registry_path, save_registry, shred_file, store_secret,
+    validate_name, Backend,
 };
 use suite_policy::{append_audit, Policy};
 
@@ -71,6 +72,27 @@ enum Cmd {
     Set { name: String },
     /// Delete a secret from the keychain and the registry.
     Delete { name: String },
+    /// Import an existing .env file into the keychain (1-command
+    /// migration). Verifies every key by reading it back; values are
+    /// never printed. With --shred, securely overwrites and deletes
+    /// the .env afterwards and ensures .gitignore covers it.
+    Import {
+        /// Path to the .env file to import.
+        path: PathBuf,
+        /// Overwrite + delete the .env after successful verified import.
+        #[arg(long)]
+        shred: bool,
+        /// List keys that would be imported; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite secrets that already exist (default: skip them).
+        #[arg(long)]
+        force: bool,
+        /// Where to store secrets: keychain (default) or env (CI/tests;
+        /// env values do not persist beyond this process).
+        #[arg(long, default_value = "keychain")]
+        backend: Backend,
+    },
     /// List stored secret names (never values).
     List,
     /// Verify secrets exist without printing values (CI pre-flight).
@@ -101,6 +123,13 @@ fn main() -> Result<()> {
         } => run(&secrets, backend, &command),
         Cmd::Set { name } => set(&name),
         Cmd::Delete { name } => delete(&name),
+        Cmd::Import {
+            path,
+            shred,
+            dry_run,
+            force,
+            backend,
+        } => import(&path, shred, dry_run, force, backend),
         Cmd::List => list(),
         Cmd::Check { names, backend } => check(&names, backend),
     }
@@ -232,6 +261,60 @@ fn list() -> Result<()> {
     }
     for name in &registry.names {
         println!("{name}");
+    }
+    Ok(())
+}
+
+fn import(path: &PathBuf, shred: bool, dry_run: bool, force: bool, backend: Backend) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let entries = parse_dotenv(&text)?;
+    if entries.is_empty() {
+        bail!("no KEY=VALUE entries found in {}", path.display());
+    }
+    if dry_run {
+        println!(
+            "env-ghost import (dry-run): {} key(s) in {} — nothing written:",
+            entries.len(),
+            path.display()
+        );
+        for entry in &entries {
+            println!("  {}", entry.name);
+        }
+        if shred {
+            println!("  (--shred would overwrite + delete the file after import)");
+        }
+        return Ok(());
+    }
+    let report = import_entries(backend, &entries, force)?;
+    // Register imported names (names only) so `list`/`check` see them.
+    let registry_file = registry_path();
+    let mut registry = load_registry(&registry_file)?;
+    for name in &report.imported {
+        registry.add(name);
+    }
+    save_registry(&registry_file, &registry)?;
+    audit("import", &report.imported);
+    for name in &report.imported {
+        println!("imported + verified  {name}");
+    }
+    for name in &report.skipped_existing {
+        println!("skipped (exists)     {name}  — re-run with --force to overwrite");
+    }
+    eprintln!(
+        "env-ghost: imported {} of {} key(s) from {}",
+        report.imported.len(),
+        entries.len(),
+        path.display()
+    );
+    if shred {
+        // Only shred when everything in the file is safely stored:
+        // imported now, or already present (skipped) in the backend.
+        shred_file(path)?;
+        eprintln!("env-ghost: shredded {}", path.display());
+        if ensure_gitignored(path)? {
+            eprintln!("env-ghost: added .env to .gitignore next to it");
+        }
     }
     Ok(())
 }
