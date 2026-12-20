@@ -7,6 +7,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- slop-guard: Swift Package Manager support — `Package.swift` +
+  `Package.resolved` (v1/v2/v3) parsing, Swift typosquat list,
+  canonical-owner check for well-known packages (e.g. `apple/swift-nio`),
+  moving-branch pin warnings; local path dependencies skipped.
 - Unified `policy.toml` Policy-as-Code (`crates/suite-policy`, minimal
   TOML-subset parser, unknown keys rejected): `[mcp_lock]`
   block_schema_changes/allow_added/allow_removed, `[pii_shield]`
