@@ -1,0 +1,27 @@
+{
+  "version": "0.2.0",
+  "description": "Security suite for AI agents: mcp-lock, pii-shield, env-ghost, slop-guard",
+  "homepage": "https://github.com/raghavkhandal72-coder/agent-security-suite",
+  "license": "MIT OR Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/raghavkhandal72-coder/agent-security-suite/releases/download/v0.2.0/agent-security-suite-v0.2.0-x86_64-pc-windows-msvc.zip",
+      "hash": "REPLACE_WITH_RELEASE_ASSET_SHA256"
+    }
+  },
+  "bin": [
+    "mcp-lock.exe",
+    "pii-shield.exe",
+    "env-ghost.exe",
+    "slop-guard.exe",
+    "agent-suite.exe"
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/raghavkhandal72-coder/agent-security-suite/releases/download/v$version/agent-security-suite-v$version-x86_64-pc-windows-msvc.zip"
+      }
+    }
+  }
+}

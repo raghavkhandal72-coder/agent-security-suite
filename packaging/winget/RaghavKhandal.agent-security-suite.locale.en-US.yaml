@@ -1,0 +1,10 @@
+PackageIdentifier: RaghavKhandal.agent-security-suite
+PackageVersion: 0.2.0
+PackageLocale: en-US
+Publisher: Raghav Khandal
+PackageName: agent-security-suite
+PackageUrl: https://github.com/raghavkhandal72-coder/agent-security-suite
+License: MIT OR Apache-2.0
+ShortDescription: "Security suite for AI agents: mcp-lock, pii-shield, env-ghost, slop-guard"
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
