@@ -1,0 +1,36 @@
+.TH MCP-LOCK 1
+.SH NAME
+mcp-lock
+.SH SYNOPSIS
+.br
+Lock MCP tools/prompts/resources; block silent rug-pulls
+.br
+
+.br
+Usage: mcp-lock <COMMAND>
+.br
+
+.br
+Commands:
+.br
+  lock          Fetch tools/list + prompts/list + resources/list from the server and write a lockfile pinning all three surfaces
+.br
+  verify        Re-fetch all surfaces and fail if any differs from the lockfile
+.br
+  diff          Human-readable field-level diff between two saved tools/list payloads — review exactly what a server update changed before re-locking. Exits 2 when anything differs
+.br
+  audit-verify  Validate a hash-chained audit log (tamper detection)
+.br
+  init          1-command auto-setup: wrap every MCP server in a client config (Claude/Cursor/Codex/VS Code) with `mcp-lock proxy`. Backs up the config first; idempotent
+.br
+  proxy         Transparent stdio proxy that blocks tool-list rug-pulls live
+.br
+  help          Print this message or the help of the given subcommand(s)
+.br
+
+.br
+Options:
+.br
+  -h, --help     Print help
+.br
+  -V, --version  Print version

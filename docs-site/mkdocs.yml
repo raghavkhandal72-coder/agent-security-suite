@@ -1,0 +1,11 @@
+site_name: agent-security-suite
+site_url: https://raghavkhandal72-coder.github.io/agent-security-suite/
+repo_url: https://github.com/raghavkhandal72-coder/agent-security-suite
+theme:
+  name: material
+  palette:
+    scheme: slate
+nav:
+  - Home: index.md
+# Skeleton: `pip install mkdocs-material && mkdocs serve` in docs-site/.
+# Not yet deployed to GitHub Pages.
