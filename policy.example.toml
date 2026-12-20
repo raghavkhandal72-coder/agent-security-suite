@@ -8,6 +8,11 @@
 block_schema_changes = true
 allow_added = false
 allow_removed = false
+# Enforcement preset: "strict" blocks any surface change,
+# "balanced" blocks structural changes and warns on description-only
+# edits, "relaxed" warns on everything except removed tools.
+# CLI --preset overrides this; this overrides the lockfile preset.
+# preset = "balanced"
 
 [pii_shield]
 # Built-in categories to redact. Omit/empty = all

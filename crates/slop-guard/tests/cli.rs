@@ -173,3 +173,27 @@ fn swift_package_manager_scanned() {
     assert!(stdout.contains("branch"), "branch warning: {stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn transitive_cargo_lock_audit_blocks_deep_typosquat() {
+    let dir = fixture_dir("transitive");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nserde=\"1\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde\",\n]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"abc\"\ndependencies = [\n \"serde-jsn\",\n]\n\n[[package]]\nname = \"serde-jsn\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"def\"\n",
+    )
+    .unwrap();
+    let (ok, stdout) = check(&dir, &["--transitive"]);
+    assert!(!ok, "stdout: {stdout}");
+    assert!(stdout.contains("serde-jsn"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("app -> serde -> serde-jsn"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("age unverified"), "stdout: {stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
