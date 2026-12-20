@@ -1,2 +1,331 @@
+<div align="center">
+
+<img src="assets/logo.svg" width="96" alt="agent-security-suite logo">
+
 # agent-security-suite
-mcp-lock, pii-shield, env-ghost, and slop-guard: local security tools for AI agents
+
+**Four small Rust guardrails for the ways local AI agents actually bite you.**
+
+[![CI](https://github.com/raghavkhandal72-coder/agent-security-suite/actions/workflows/ci.yml/badge.svg)](https://github.com/raghavkhandal72-coder/agent-security-suite/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.75+](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#install)
+
+*33/33 tests passing · single binaries · no account, no cloud, no telemetry*
+
+</div>
+
+---
+
+## Why
+
+Coding agents run on your machine, read your project folder, call tools you
+approved once, send your code to cloud models, and suggest packages to
+install. Each of those is a failure mode with a name:
+
+- an MCP server **silently mutates a tool description** after you approved
+  it ("rug pull") and smuggles instructions to the model;
+- a prompt, log line, or fixture carries **API keys and PII into a cloud
+  LLM request**;
+- your **`.env` file sits in the repo** the agent can read — one prompt
+  injection away from leaking;
+- the agent **hallucinates a package name**, and an attacker has already
+  registered it ("slopsquatting").
+
+This suite is one small, single-purpose binary per failure mode. Each works
+standalone; together with
+[mcp-keepalive](https://github.com/raghavkhandal72-coder/mcp-keepalive)
+they cover the local-agent trust boundary end to end.
+
+## The tools
+
+| Tool | What it stops | One-liner |
+| --- | --- | --- |
+| [`mcp-lock`](#mcp-lock) | MCP tool-description rug-pulls | `mcp-lock proxy --lock mcp.lock -- <server>` |
+| [`pii-shield`](#pii-shield) | PII/secrets leaking to cloud LLMs | `pii-shield serve --upstream https://api.openai.com` |
+| [`env-ghost`](#env-ghost) | `.env` files on disk | `env-ghost run --secret OPENAI_API_KEY -- npm start` |
+| [`slop-guard`](#slop-guard) | Hallucinated-package installs | `slop-guard check .` |
+
+## ⚡ 30-second quickstart
+
+```sh
+# Install all four from source (or grab prebuilt binaries from Releases)
+cargo install --git https://github.com/raghavkhandal72-coder/agent-security-suite mcp-lock pii-shield env-ghost slop-guard
+
+# …then, in any project an agent touches:
+slop-guard check .                                   # before installing anything it suggested
+env-ghost run --secret OPENAI_API_KEY -- npm start   # no .env on disk
+mcp-lock lock --output mcp.lock -- npx -y some-mcp-server
+```
+
+## 👀 Real demo output
+
+`slop-guard` catching a hallucinated package before install:
+
+```console
+$ cat requirements.txt
+reqeusts==2.32.0
+requests==2.32.0
+
+$ slop-guard check . --offline
+[BLOCKED] pypi:reqeusts — possible typosquat of popular pypi package `requests` (in requirements.txt)
+slop-guard: checked 2 dependencies (offline heuristics) — 1 blocked, 0 warning(s), 0 allowlisted
+Do not install blocked packages. If one is a legitimate internal package, add it to an --allowlist file.
+$ echo $?
+1
+```
+
+`pii-shield` redacting before anything leaves the machine:
+
+```console
+$ echo "mail jane@example.com, key sk-proj-…" | pii-shield filter
+mail <EMAIL_1>, key <SECRET_1>
+```
+
+`mcp-lock` pinning a tool schema (SHA-256 over canonical JSON):
+
+```console
+$ mcp-lock lock --tools-file tools.json --output mcp.lock
+mcp-lock: locked 1 tool(s) -> mcp.lock (overall 5c15a433e133)
+$ mcp-lock verify --tools-file tools.json --lock mcp.lock
+mcp-lock: OK — 1 tool(s) match the lockfile
+```
+
+## How they fit together
+
+```mermaid
+flowchart LR
+    subgraph local["Your machine"]
+        A["Coding agent / IDE"]
+        E["env-ghost<br/>keychain → process env"]
+        L["mcp-lock proxy<br/>schema integrity"]
+        K["mcp-keepalive<br/>crash recovery"]
+        S["MCP server"]
+        P["pii-shield<br/>redact ⇄ restore"]
+        G["slop-guard<br/>pre-install / CI gate"]
+    end
+    A -->|"tool calls"| K --> L --> S
+    A -->|"LLM requests"| P -->|"placeholders only"| C["Cloud LLM API"]
+    E -.->|"secrets, never on disk"| A
+    G -.->|"blocks typosquats"| A
+```
+
+---
+
+## mcp-lock
+
+An MCP server can look safe when you approve it, then silently change a
+tool's description or input schema later to smuggle prompt-injection text
+to the model. `mcp-lock` pins tool schemas in a lockfile, like
+`package-lock.json` for MCP tools.
+
+```sh
+# Pin the current tool schemas
+mcp-lock lock --output mcp.lock -- npx -y some-mcp-server
+
+# CI / pre-flight check: exits non-zero with a diff on any change
+mcp-lock verify --lock mcp.lock -- npx -y some-mcp-server
+
+# Live enforcement: transparent stdio proxy that blocks rug-pulls
+mcp-lock proxy --lock mcp.lock -- npx -y some-mcp-server
+```
+
+Each tool's `name + description + inputSchema` is canonicalized (sorted
+keys) and SHA-256 hashed into `mcp.lock`, along with an overall hash. In
+proxy mode, a `tools/list` response that doesn't match the lockfile is
+replaced with a JSON-RPC error and the upstream is terminated — the mutated
+tools never reach the model.
+
+Offline/CI use: `lock` and `verify` also accept `--tools-file payload.json`
+with a saved `tools/list` response instead of spawning the server.
+
+**Pairing with mcp-keepalive:** stack the proxies —
+`mcp-keepalive -- mcp-lock proxy --lock mcp.lock -- <server>` — keepalive
+handles crashes/restarts, mcp-lock enforces schema integrity across them.
+
+**Limitations:** only `tools/list` is locked (prompts/resources are not, in
+v1). A legitimate server update requires re-running `mcp-lock lock`, which
+is the point: changes are accepted explicitly, never silently.
+
+## pii-shield
+
+A local proxy between your IDE/CLI and a cloud LLM API. Request bodies are
+scanned locally; secrets and PII are replaced with stable placeholders
+(`<SECRET_1>`, `<EMAIL_1>`, …) before anything leaves the machine, and
+placeholders in the response are restored locally. The same value always
+maps to the same placeholder within a request, so the model can still
+reason about identity without seeing the data.
+
+```sh
+pii-shield serve --listen 127.0.0.1:8787 --upstream https://api.openai.com
+# Point your client at http://127.0.0.1:8787/v1/... instead of the API.
+# Add --custom-regex 'EMP-\d{5}' for internal identifiers.
+```
+
+Pipeline mode for scripts and testing:
+
+```sh
+echo "mail jane@example.com, key sk-proj-..." | pii-shield filter --map-out map.json
+pii-shield restore --map map.json < response.txt
+```
+
+Built-in patterns: `sk-…`/`sk-ant-…`/`sk-proj-…` keys, GitHub tokens, AWS
+access key IDs, Slack tokens, generic `Bearer` tokens, emails, phone
+numbers, and Luhn-valid credit card numbers (the checksum gate keeps order
+numbers untouched).
+
+**Limitations (v1, honestly):** bodies are buffered, so streaming (SSE)
+responses are not supported — use non-streaming completions. Only bodies
+are redacted; headers (including your Authorization key) pass through, as
+the upstream needs them. Pattern-based redaction catches common shapes,
+not every secret format or free-form sensitive text — treat it as a safety
+net, not a guarantee.
+
+## env-ghost
+
+Coding agents read your project folder. A `.env` file in it is one prompt
+injection away from leaking. `env-ghost` keeps secrets in the OS keychain
+(macOS Keychain / Windows Credential Manager / Linux Secret Service) and
+injects them only into the child process environment:
+
+```sh
+env-ghost set OPENAI_API_KEY            # hidden prompt, stored in keychain
+env-ghost run --secret OPENAI_API_KEY -- npm start
+env-ghost list                          # names only, never values
+env-ghost delete OPENAI_API_KEY
+```
+
+Values are never written to disk and never printed; the child's exit code
+is propagated exactly; a missing secret fails before the child starts.
+`--backend env` reads from the current environment instead, for CI where
+the platform already injects secrets.
+
+**Limitations:** the child process (and anything it spawns) can still read
+its own environment — env-ghost removes the at-rest file, it is not a
+sandbox. On Linux it needs a Secret Service provider (e.g. GNOME Keyring
+or KWallet) running.
+
+## slop-guard
+
+Coding agents sometimes invent package names that don't exist; attackers
+register those names with malicious code. `slop-guard` scans manifests
+before install and blocks the suspicious ones:
+
+```sh
+slop-guard check .                      # package.json, requirements.txt, Cargo.toml (recursive)
+slop-guard check . --offline            # heuristics only, no registry calls
+slop-guard check . --allowlist allow.txt --min-age-days 30
+```
+
+Checks: typosquat similarity (Levenshtein) against curated popular-package
+lists per ecosystem (`reqeusts` → `requests`, `expresss` → `express`),
+suspicious name patterns, and in online mode registry existence, package
+age, and download counts via the public npm/PyPI/crates.io APIs. Blocked
+packages exit non-zero, so it can gate CI or a pre-install hook. Network
+failures degrade to warnings; a package the registry definitively doesn't
+have is blocked.
+
+**Limitations:** the popular-package lists are curated shortlists, not
+registry mirrors, so typosquats of less-famous packages rely on the
+age/existence checks. PyPI doesn't publish download counts via its JSON
+API, so that signal is npm/crates.io only. Legitimate brand-new or
+internal packages need an `--allowlist` entry.
+
+---
+
+## Install
+
+```sh
+# From GitHub (all four, or name just the ones you want)
+cargo install --git https://github.com/raghavkhandal72-coder/agent-security-suite mcp-lock pii-shield env-ghost slop-guard
+
+# From a clone
+git clone https://github.com/raghavkhandal72-coder/agent-security-suite
+cd agent-security-suite
+cargo install --path crates/mcp-lock   # …etc.
+```
+
+Prebuilt archives (Linux x86_64, macOS arm64/x86_64, Windows) with a
+`SHA256SUMS` file are published to
+[GitHub Releases](https://github.com/raghavkhandal72-coder/agent-security-suite/releases)
+by the release workflow on `v*` tags — verify the checksum before running.
+
+## Proof
+
+**33/33 tests passing** (`cargo test --workspace`), clippy clean with
+`-D warnings`, fmt checked — in CI on Linux/macOS/Windows. Per crate:
+mcp-lock 7 (canonical hashing, lock→verify→mutated-description blocked),
+pii-shield 8 (placeholder stability, restore round-trip, Luhn gate),
+env-ghost 9 (injection into child only, exit-code propagation,
+missing-secret failure), slop-guard 9 (typosquats blocked offline,
+allowlist suppression). Extra smoke tests beyond the suite: `mcp-lock
+proxy` blocking a mutated description live, `pii-shield serve` redacting
+against a local echo upstream, `slop-guard` online mode blocking a
+nonexistent PyPI package.
+
+## FAQ
+
+**Do these phone home?** No telemetry, no accounts. The only network calls
+are `pii-shield` forwarding to *your* configured upstream and `slop-guard`
+querying public registry APIs (skip with `--offline`).
+
+**Can I use just one tool?** Yes — each crate is a standalone binary with
+no dependency on the others.
+
+**Does env-ghost make secrets safe from the agent itself?** It removes the
+at-rest `.env` file an agent can casually read. A process you launch with
+a secret can still read its own environment — it is not a sandbox, and the
+README says so rather than overselling.
+
+**What happens when an MCP server legitimately updates its tools?**
+`mcp-lock verify` fails with a diff naming the changed tools; you review
+and re-run `mcp-lock lock`. Explicit acceptance is the feature.
+
+## Roadmap
+
+- [ ] `mcp-lock`: lock prompts/resources too, not just `tools/list`
+- [ ] `pii-shield`: streaming (SSE) response restoration
+- [ ] `slop-guard`: larger popular-package lists, more ecosystems (Go, Ruby)
+- [ ] crates.io publishing for all four tools
+
+## Part of an ecosystem
+
+| Repo | What it does |
+| --- | --- |
+| [mcp-keepalive](https://github.com/raghavkhandal72-coder/mcp-keepalive) | MCP proxy that survives server crashes: restart + session rehydration + request replay |
+| [cybersec-agent-skills](https://github.com/raghavkhandal72-coder/cybersec-agent-skills) | Security audit skills with executable scanners, SARIF + CBOM output |
+| [pqc-ast](https://github.com/raghavkhandal72-coder/pqc-ast) | Tree-sitter source scanner for quantum-vulnerable crypto (Rust/Python/JS/Go) |
+| **agent-security-suite** (this repo) | `mcp-lock`, `pii-shield`, `env-ghost`, `slop-guard` — local guardrails for AI agents |
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --all-targets --workspace -- -D warnings
+cargo fmt --all
+```
+
+## Docs & examples
+
+- [Examples](examples/README.md) — one runnable recipe per tool, with
+  sample lockfile / PII input / allowlist files
+- [Architecture](docs/ARCHITECTURE.md) — design, threat model, tradeoffs
+- [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: bug fixes come with a
+regression test; fmt, clippy `-D warnings`, and the full suite must pass;
+keep each tool single-purpose and dependency-light.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+---
+
+<div align="center">
+
+*If one of these stopped something nasty on your machine, a ⭐ helps other developers find it.*
+
+</div>

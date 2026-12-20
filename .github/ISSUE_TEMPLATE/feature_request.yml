@@ -1,0 +1,38 @@
+name: Feature request
+description: A new guardrail, detection pattern, or ecosystem
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: tool
+    attributes:
+      label: Tool
+      options:
+        - mcp-lock
+        - pii-shield
+        - env-ghost
+        - slop-guard
+        - new tool / suite-wide
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What failure mode bites you today? A concrete scenario beats an abstract feature.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What should the tool do? Note the constraints — single-purpose, dependency-light, no telemetry, exit codes are API.
+    validations:
+      required: true
+  - type: dropdown
+    id: contribution
+    attributes:
+      label: Are you willing to contribute it?
+      options:
+        - Yes, I'll open a PR
+        - I can help with testing
+        - Just requesting

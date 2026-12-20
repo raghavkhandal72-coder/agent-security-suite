@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "agent-security-suite"
+abstract: "Four small, single-purpose Rust tools that harden local AI-agent workflows: mcp-lock, pii-shield, env-ghost and slop-guard. No account, no cloud dependency, no telemetry."
+type: software
+authors:
+  - family-names: KHANDAL
+    given-names: RAGHAV
+    alias: raghavkhandal72-coder
+repository-code: "https://github.com/raghavkhandal72-coder/agent-security-suite"
+url: "https://github.com/raghavkhandal72-coder/agent-security-suite"
+license: MIT
+version: 0.1.0
+keywords:
+  - ai-agents
+  - mcp
+  - security-tools
+  - rust
+  - secrets-management
+  - pii-redaction
+  - supply-chain-security

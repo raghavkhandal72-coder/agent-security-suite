@@ -1,0 +1,17 @@
+[package]
+name = "env-ghost"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Inject secrets from the OS keychain into a child process — no .env file on disk"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+keyring.workspace = true
+rpassword.workspace = true

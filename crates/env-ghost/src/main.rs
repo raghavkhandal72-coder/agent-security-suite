@@ -1,0 +1,159 @@
+//! `env-ghost` — ephemeral secrets injector. No `.env` on disk.
+//!
+//! ```text
+//! env-ghost set OPENAI_API_KEY          # prompts (no echo), stores in OS keychain
+//! env-ghost run --secret OPENAI_API_KEY -- npm start
+//! env-ghost list                        # names only, never values
+//! env-ghost delete OPENAI_API_KEY
+//! ```
+//!
+//! Secrets are injected only into the child process environment. They
+//! are never written to a file and never printed. The child's exit code
+//! is propagated exactly.
+
+use std::io::{IsTerminal, Read};
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+
+use env_ghost::{
+    delete_secret, fetch_secret, load_registry, registry_path, save_registry, store_secret,
+    validate_name, Backend,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "env-ghost",
+    version,
+    about = "Inject keychain secrets into a child process — no .env on disk"
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Run a command with secrets injected into its environment.
+    Run {
+        /// Secret name to inject (repeatable).
+        #[arg(long = "secret", required = true)]
+        secrets: Vec<String>,
+        /// Where to fetch secrets from: keychain (default) or env (CI/tests).
+        #[arg(long, default_value = "keychain")]
+        backend: Backend,
+        /// The command to run, after `--`.
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
+    },
+    /// Store a secret in the OS keychain (prompts without echo on a TTY,
+    /// otherwise reads stdin).
+    Set { name: String },
+    /// Delete a secret from the keychain and the registry.
+    Delete { name: String },
+    /// List stored secret names (never values).
+    List,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    match args.command {
+        Cmd::Run {
+            secrets,
+            backend,
+            command,
+        } => run(&secrets, backend, &command),
+        Cmd::Set { name } => set(&name),
+        Cmd::Delete { name } => delete(&name),
+        Cmd::List => list(),
+    }
+}
+
+fn run(secrets: &[String], backend: Backend, command: &[String]) -> Result<()> {
+    // Fetch everything first: fail before spawning if anything is
+    // missing, so the child never starts half-configured.
+    let mut envs = Vec::new();
+    for name in secrets {
+        envs.push((name.clone(), fetch_secret(backend, name)?));
+    }
+
+    let (program, args) = command.split_first().context("no command given")?;
+    let mut child = Command::new(program)
+        .args(args)
+        .envs(envs)
+        .spawn()
+        .with_context(|| format!("failed to spawn {}", command.join(" ")))?;
+    let status = child.wait().context("failed to wait for child process")?;
+
+    // Propagate the child's exit code exactly.
+    match status.code() {
+        Some(code) => std::process::exit(code),
+        None => {
+            // Terminated by a signal (Unix).
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    std::process::exit(128 + signal);
+                }
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+fn set(name: &str) -> Result<()> {
+    validate_name(name)?;
+    let value = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("Value for {name} (input hidden): "))
+            .context("failed to read secret from terminal")?
+    } else {
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .context("failed to read secret from stdin")?;
+        input.trim_end_matches(['\r', '\n']).to_owned()
+    };
+    if value.is_empty() {
+        bail!("refusing to store an empty secret for {name}");
+    }
+    store_secret(name, &value)?;
+    let path = registry_path();
+    let mut registry = load_registry(&path)?;
+    registry.add(name);
+    save_registry(&path, &registry)?;
+    eprintln!("env-ghost: stored {name} in the OS keychain");
+    Ok(())
+}
+
+fn delete(name: &str) -> Result<()> {
+    validate_name(name)?;
+    let removed_from_keychain = delete_secret(name)?;
+    let path = registry_path();
+    let mut registry = load_registry(&path)?;
+    let removed_from_registry = registry.remove(name);
+    save_registry(&path, &registry)?;
+    if removed_from_keychain || removed_from_registry {
+        eprintln!("env-ghost: deleted {name}");
+        Ok(())
+    } else {
+        bail!("secret `{name}` was not found in the keychain or registry")
+    }
+}
+
+fn list() -> Result<()> {
+    let registry = load_registry(&registry_path())?;
+    if registry.names.is_empty() {
+        eprintln!("env-ghost: no secrets stored yet (try `env-ghost set NAME`)");
+    }
+    for name in &registry.names {
+        println!("{name}");
+    }
+    Ok(())
+}

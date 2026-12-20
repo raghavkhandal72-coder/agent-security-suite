@@ -1,0 +1,43 @@
+name: Bug report
+description: A tool misbehaved, missed something it should catch, or crashed
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: tool
+    attributes:
+      label: Tool
+      options:
+        - mcp-lock
+        - pii-shield
+        - env-ghost
+        - slop-guard
+        - build / CI / docs
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Exact command and smallest input that reproduces it. Redact real secrets — use fake values with the same shape.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour (including exit code)
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, tool version or commit, rustc --version if built from source
+    validations:
+      required: true
