@@ -19,14 +19,48 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
 use mcp_lock::{
-    check_surface_response, detailed_diff, extract_surface, extract_tools, Lockfile, Surface,
+    check_surface_response, detailed_diff, extract_surface, extract_tools, Lockfile, Preset,
+    Surface,
 };
+
+/// CLI spelling of [`Preset`].
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PresetArg {
+    Strict,
+    Balanced,
+    Relaxed,
+}
+
+impl From<PresetArg> for Preset {
+    fn from(arg: PresetArg) -> Self {
+        match arg {
+            PresetArg::Strict => Preset::Strict,
+            PresetArg::Balanced => Preset::Balanced,
+            PresetArg::Relaxed => Preset::Relaxed,
+        }
+    }
+}
+
+/// Preset resolution: CLI > policy.toml > lockfile > strict.
+fn resolve_preset(
+    cli: Option<PresetArg>,
+    policy: &Policy,
+    lock: Option<&Lockfile>,
+) -> Result<Preset> {
+    if let Some(cli) = cli {
+        return Ok(cli.into());
+    }
+    if let Some(preset) = &policy.mcp_lock.preset {
+        return preset.parse();
+    }
+    Ok(lock.map_or(Preset::Strict, |l| l.preset()))
+}
 use suite_policy::{append_audit_opt, resolve_audit_path, verify_chain, Policy};
 
 #[derive(Debug, Parser)]
@@ -52,6 +86,16 @@ enum Cmd {
         /// spawning the server (offline / CI use).
         #[arg(long)]
         tools_file: Option<PathBuf>,
+        /// Enforcement preset stored in the lockfile:
+        /// strict (block any change) | balanced (block structural,
+        /// warn description-only) | relaxed (warn all except removed
+        /// tools). Default: policy.toml preset, else strict.
+        #[arg(long, value_enum)]
+        preset: Option<PresetArg>,
+        /// Unified policy.toml (its [mcp_lock] preset is used when
+        /// --preset is absent).
+        #[arg(long)]
+        policy: Option<PathBuf>,
         /// The MCP server command, after `--`.
         #[arg(
             trailing_var_arg = true,
@@ -72,6 +116,11 @@ enum Cmd {
         /// Tolerate tools removed since locking (changed tools still fail).
         #[arg(long)]
         allow_removed: bool,
+        /// Override the enforcement preset for this run
+        /// (strict|balanced|relaxed). Default: policy.toml preset,
+        /// else the preset stored in the lockfile, else strict.
+        #[arg(long, value_enum)]
+        preset: Option<PresetArg>,
         /// Unified policy.toml (CLI flags override policy values).
         #[arg(long)]
         policy: Option<PathBuf>,
@@ -122,11 +171,23 @@ enum Cmd {
         /// the proxy's own default — run `mcp-lock lock` per server).
         #[arg(long)]
         lock: Option<PathBuf>,
+        /// Enforcement preset baked into the wrapped proxy command
+        /// (strict|balanced|relaxed). Default: proxy resolves it
+        /// from policy/lockfile at runtime.
+        #[arg(long, value_enum)]
+        preset: Option<PresetArg>,
     },
     /// Transparent stdio proxy that blocks tool-list rug-pulls live.
     Proxy {
         #[arg(long, default_value = "mcp.lock")]
         lock: PathBuf,
+        /// Override the enforcement preset (strict|balanced|relaxed).
+        /// Default: policy.toml preset, else lockfile preset, else strict.
+        #[arg(long, value_enum)]
+        preset: Option<PresetArg>,
+        /// Unified policy.toml ([mcp_lock] preset).
+        #[arg(long)]
+        policy: Option<PathBuf>,
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
@@ -143,14 +204,18 @@ async fn main() -> Result<()> {
         Cmd::Lock {
             output,
             tools_file,
+            preset,
+            policy,
             server,
         } => {
+            let policy = Policy::load_opt(policy.as_deref())?;
+            let preset = resolve_preset(preset, &policy, None)?;
             let (surface, lock_pr) = load_surface(tools_file.as_deref(), &server).await?;
-            let lock = Lockfile::from_surface(server, &surface, lock_pr)?;
+            let lock = Lockfile::from_surface(server, &surface, lock_pr, Some(preset))?;
             std::fs::write(&output, lock.to_json()?)
                 .with_context(|| format!("failed to write {}", output.display()))?;
             eprintln!(
-                "mcp-lock: locked {} tool(s), {} prompt(s), {} resource(s) -> {} (overall {})",
+                "mcp-lock: locked {} tool(s), {} prompt(s), {} resource(s) [preset {preset}] -> {} (overall {})",
                 lock.tools.len(),
                 lock.prompts.as_ref().map_or(0, |m| m.len()),
                 lock.resources.as_ref().map_or(0, |m| m.len()),
@@ -164,6 +229,7 @@ async fn main() -> Result<()> {
             tools_file,
             allow_added,
             allow_removed,
+            preset,
             policy,
             audit_log,
             server,
@@ -174,11 +240,16 @@ async fn main() -> Result<()> {
             let allow_removed = allow_removed || policy.mcp_lock.allow_removed.unwrap_or(false);
             let block = policy.mcp_lock.block_schema_changes.unwrap_or(true);
             let lock = read_lockfile(&lock)?;
+            let preset = resolve_preset(preset, &policy, Some(&lock))?;
             let (surface, _) = load_surface(tools_file.as_deref(), &server).await?;
             let diff = lock
                 .diff_surface(&surface)?
                 .tolerating(allow_added, allow_removed);
             for warning in &diff.warnings {
+                eprintln!("mcp-lock: warning: {warning}");
+            }
+            let verdict = preset.evaluate(&diff);
+            for warning in &verdict.warnings {
                 eprintln!("mcp-lock: warning: {warning}");
             }
             if diff.is_empty() {
@@ -187,6 +258,7 @@ async fn main() -> Result<()> {
                     "mcp-lock",
                     "verify_ok",
                     json!({
+                        "preset": preset.as_str(),
                         "tools": lock.tools.len(),
                         "prompts": lock.prompts.as_ref().map_or(0, |m| m.len()),
                         "resources": lock.resources.as_ref().map_or(0, |m| m.len()),
@@ -200,28 +272,39 @@ async fn main() -> Result<()> {
                 );
                 Ok(())
             } else {
+                let blocked = !verdict.blocked.is_empty();
                 append_audit_opt(
                     audit_path.as_deref(),
                     "mcp-lock",
-                    if block {
+                    if blocked && block {
                         "verify_blocked"
                     } else {
                         "verify_warned"
                     },
                     json!({
+                        "preset": preset.as_str(),
                         "tools": {"added": diff.tools.added, "removed": diff.tools.removed, "changed": diff.tools.changed},
                         "prompts": {"added": diff.prompts.added, "removed": diff.prompts.removed, "changed": diff.prompts.changed},
                         "resources": {"added": diff.resources.added, "removed": diff.resources.removed, "changed": diff.resources.changed},
                     }),
                 )?;
-                eprintln!("mcp-lock: MCP SURFACE MISMATCH — possible rug-pull:\n{diff}");
-                eprintln!("Review it with `mcp-lock diff --old <before.json> --new <after.json>`; if legitimate, re-run `mcp-lock lock` to accept it.");
-                if block {
-                    std::process::exit(2);
+                if blocked {
+                    eprintln!(
+                        "mcp-lock: MCP SURFACE MISMATCH [preset {preset}] — possible rug-pull:\n{}",
+                        verdict.blocked
+                    );
+                    eprintln!("Review it with `mcp-lock diff --old <before.json> --new <after.json>`; if legitimate, re-run `mcp-lock lock` to accept it.");
+                    if block {
+                        std::process::exit(2);
+                    }
+                    eprintln!(
+                        "mcp-lock: policy block_schema_changes=false — warning only, not blocking"
+                    );
+                } else {
+                    eprintln!(
+                        "mcp-lock: surface changed but preset {preset} tolerates it — warning only (re-run `mcp-lock lock` to accept)"
+                    );
                 }
-                eprintln!(
-                    "mcp-lock: policy block_schema_changes=false — warning only, not blocking"
-                );
                 Ok(())
             }
         }
@@ -277,11 +360,16 @@ async fn main() -> Result<()> {
             config,
             dry_run,
             lock,
+            preset,
         } => {
             let mut wrap_prefix = vec!["proxy".to_string()];
             if let Some(lock) = lock {
                 wrap_prefix.push("--lock".into());
                 wrap_prefix.push(lock.display().to_string());
+            }
+            if let Some(preset) = preset {
+                wrap_prefix.push("--preset".into());
+                wrap_prefix.push(Preset::from(preset).as_str().into());
             }
             let opts = init::InitOptions {
                 client,
@@ -299,12 +387,19 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Proxy { lock, server } => {
+        Cmd::Proxy {
+            lock,
+            preset,
+            policy,
+            server,
+        } => {
+            let policy = Policy::load_opt(policy.as_deref())?;
             let lock = read_lockfile(&lock)?;
+            let preset = resolve_preset(preset, &policy, Some(&lock))?;
             if server.is_empty() {
                 bail!("proxy mode needs a server command: mcp-lock proxy --lock mcp.lock -- <command...>");
             }
-            run_proxy(lock, &server).await
+            run_proxy(lock, preset, &server).await
         }
     }
 }
@@ -478,7 +573,7 @@ async fn fetch_surface(server: &[String]) -> Result<Surface> {
 /// client stdout, verifying every list response on the way back.
 /// On mismatch the response is replaced with a JSON-RPC error, the
 /// upstream is terminated, and the proxy exits non-zero.
-async fn run_proxy(lock: Lockfile, server: &[String]) -> Result<()> {
+async fn run_proxy(lock: Lockfile, preset: Preset, server: &[String]) -> Result<()> {
     let mut child = spawn_server(server)?;
     let mut server_stdin = child.stdin.take().context("server stdin unavailable")?;
     let server_stdout = child.stdout.take().context("server stdout unavailable")?;
@@ -517,7 +612,12 @@ async fn run_proxy(lock: Lockfile, server: &[String]) -> Result<()> {
                 for warning in &diff.warnings {
                     eprintln!("mcp-lock: warning: {warning}");
                 }
-                if !diff.is_empty() {
+                let verdict = preset.evaluate(&diff);
+                for warning in &verdict.warnings {
+                    eprintln!("mcp-lock: warning: {warning}");
+                }
+                if !verdict.blocked.is_empty() {
+                    let diff = verdict.blocked;
                     let id = message.get("id").cloned().unwrap_or(Value::Null);
                     let error = json!({
                         "jsonrpc": "2.0",

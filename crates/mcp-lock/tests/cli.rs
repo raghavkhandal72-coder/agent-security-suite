@@ -267,3 +267,120 @@ fn lock_verify_covers_prompts_and_resources() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn preset_balanced_warns_description_blocks_schema_and_cli_overrides() {
+    let dir = temp_dir();
+    let tools = dir.join("tools.json");
+    let lock = dir.join("mcp.lock");
+    let bin = env!("CARGO_BIN_EXE_mcp-lock");
+    std::fs::write(&tools, tools_payload("Read a file")).unwrap();
+    let out = Command::new(bin)
+        .args(["lock", "--preset", "balanced", "--output"])
+        .arg(&lock)
+        .arg("--tools-file")
+        .arg(&tools)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(std::fs::read_to_string(&lock)
+        .unwrap()
+        .contains("\"preset\": \"balanced\""));
+
+    // Description-only mutation: balanced warns, exit 0.
+    std::fs::write(&tools, tools_payload("Read a file, politely")).unwrap();
+    let out = Command::new(bin)
+        .args(["verify", "--lock"])
+        .arg(&lock)
+        .arg("--tools-file")
+        .arg(&tools)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "balanced should warn only");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("description-only"));
+
+    // CLI override to strict blocks the same mutation.
+    let out = Command::new(bin)
+        .args(["verify", "--preset", "strict", "--lock"])
+        .arg(&lock)
+        .arg("--tools-file")
+        .arg(&tools)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    // Structural (schema) mutation blocks even under balanced.
+    std::fs::write(
+        &tools,
+        serde_json::json!({"result": {"tools": [{
+            "name": "read_file", "description": "Read a file",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"}, "recursive": {"type": "boolean"}}}
+        }]}})
+        .to_string(),
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["verify", "--lock"])
+        .arg(&lock)
+        .arg("--tools-file")
+        .arg(&tools)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "schema change must block");
+
+    // Removed tool blocks even under relaxed (via policy.toml preset).
+    let policy = dir.join("policy.toml");
+    std::fs::write(&policy, "[mcp_lock]\npreset = \"relaxed\"\n").unwrap();
+    std::fs::write(&tools, tools_payload("Read a file, politely")).unwrap();
+    let out = Command::new(bin)
+        .args(["verify", "--lock"])
+        .arg(&lock)
+        .arg("--tools-file")
+        .arg(&tools)
+        .arg("--policy")
+        .arg(&policy)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "relaxed warns on description");
+    std::fs::write(&tools, "{\"result\": {\"tools\": []}}").unwrap();
+    let out = Command::new(bin)
+        .args(["verify", "--lock"])
+        .arg(&lock)
+        .arg("--tools-file")
+        .arg(&tools)
+        .arg("--policy")
+        .arg(&policy)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "removed tool blocks relaxed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_preset_is_baked_into_wrapped_proxy() {
+    let dir = temp_dir();
+    let config = dir.join("mcp.json");
+    std::fs::write(
+        &config,
+        r#"{"mcpServers": {"fs": {"command": "npx", "args": ["-y", "server-fs"]}}}"#,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mcp-lock"))
+        .args([
+            "init", "--client", "cursor", "--preset", "balanced", "--config",
+        ])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("\"--preset\""), "{text}");
+    assert!(text.contains("\"balanced\""), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
