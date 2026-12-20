@@ -7,6 +7,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `mcp-lock diff --old before.json --new after.json` — human-readable
+  field-level tool diff (description text, schema properties
+  added/removed, type and required-set changes), exit 2 on any change;
+  `verify --allow-added` / `--allow-removed` tolerate added/removed
+  tools while changed tools always fail.
+- `pii-shield`: JWT, PEM private-key block, Google API key, and
+  mod-97-valid IBAN detectors; `--patterns-file` (`CATEGORY=regex`
+  lines) for `filter`/`serve`; `filter --stats` per-category counts.
+- `env-ghost check [NAME...]` — verify secrets exist (presence + length
+  only, never values), exit 2 when missing; optional JSON-lines audit
+  log via `ENV_GHOST_AUDIT_LOG` (names only) on run/set/delete/check.
+- `slop-guard`: `go.mod` support (module-path parsing, final-segment
+  typosquat checks, `proxy.golang.org` existence/age in online mode)
+  and `--format json` machine-readable report.
+- Test suite grown 33 → 44 tests.
 - Project logo, architecture documentation, worked examples, release /
   CodeQL / OpenSSF Scorecard workflows, `CITATION.cff`, `CODEOWNERS`.
 

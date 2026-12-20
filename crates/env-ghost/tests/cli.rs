@@ -100,3 +100,30 @@ fn list_reads_names_only_registry() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn check_verifies_without_printing_values() {
+    let output = Command::new(env!("CARGO_BIN_EXE_env-ghost"))
+        .args([
+            "check",
+            "--backend",
+            "env",
+            "ENV_GHOST_TEST_TOKEN",
+            "ENV_GHOST_DEFINITELY_MISSING",
+        ])
+        .env("ENV_GHOST_TEST_TOKEN", "s3cr3t-value")
+        .env_remove("ENV_GHOST_DEFINITELY_MISSING")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("OK      ENV_GHOST_TEST_TOKEN (12 chars)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("MISSING ENV_GHOST_DEFINITELY_MISSING"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("s3cr3t-value"));
+}

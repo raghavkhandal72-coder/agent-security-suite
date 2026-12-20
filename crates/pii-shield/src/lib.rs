@@ -26,6 +26,23 @@ pub struct Redaction {
     pub map: PlaceholderMap,
 }
 
+impl Redaction {
+    /// Distinct values redacted per category (`EMAIL: 2, SECRET: 1`),
+    /// for `--stats` reporting. Counts placeholders, never values.
+    pub fn counts_by_category(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for placeholder in self.map.keys() {
+            let category = placeholder
+                .trim_start_matches('<')
+                .rsplit_once('_')
+                .map(|(cat, _)| cat)
+                .unwrap_or(placeholder);
+            *counts.entry(category.to_owned()).or_insert(0) += 1;
+        }
+        counts
+    }
+}
+
 struct Pattern {
     category: &'static str,
     regex: Regex,
@@ -38,7 +55,9 @@ struct Pattern {
 
 pub struct Redactor {
     patterns: Vec<Pattern>,
-    custom: Vec<Regex>,
+    /// (placeholder category, regex) — `CUSTOM` unless the pattern
+    /// file named it, e.g. `EMPLOYEE_ID=EMP-\d{5}`.
+    custom: Vec<(String, Regex)>,
 }
 
 impl Redactor {
@@ -47,14 +66,44 @@ impl Redactor {
     pub fn new(custom_regexes: &[String]) -> Result<Self> {
         let mut custom = Vec::new();
         for pattern in custom_regexes {
-            custom.push(
+            custom.push((
+                "CUSTOM".to_owned(),
                 Regex::new(pattern).with_context(|| format!("invalid custom regex: {pattern}"))?,
-            );
+            ));
         }
         Ok(Self {
             patterns: builtin_patterns(),
             custom,
         })
+    }
+
+    /// Add patterns from a patterns file: one per line, either a bare
+    /// regex (→ `<CUSTOM_n>`) or `CATEGORY=regex` (→ `<CATEGORY_n>`,
+    /// category upper-cased, `[A-Z0-9_]`). `#` comments and blank
+    /// lines are ignored.
+    pub fn with_patterns_file(mut self, path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read patterns file {}", path.display()))?;
+        for (lineno, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (category, pattern) = match line.split_once('=') {
+                Some((name, rest))
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                {
+                    (name.to_ascii_uppercase(), rest)
+                }
+                _ => ("CUSTOM".to_owned(), line),
+            };
+            let regex = Regex::new(pattern).with_context(|| {
+                format!("invalid regex in {} line {}", path.display(), lineno + 1)
+            })?;
+            self.custom.push((category, regex));
+        }
+        Ok(self)
     }
 
     pub fn redact(&self, input: &str) -> Redaction {
@@ -82,7 +131,7 @@ impl Redactor {
                 .into_owned();
         }
 
-        for regex in &self.custom {
+        for (category, regex) in &self.custom {
             text = regex
                 .replace_all(&text, |caps: &Captures<'_>| {
                     let whole = caps.get(0).expect("match").as_str();
@@ -90,7 +139,7 @@ impl Redactor {
                     if whole.starts_with('<') && whole.ends_with('>') {
                         return whole.to_owned();
                     }
-                    state.placeholder("CUSTOM", whole)
+                    state.placeholder(category, whole)
                 })
                 .into_owned();
         }
@@ -156,6 +205,26 @@ fn builtin_patterns() -> Vec<Pattern> {
         p("SECRET", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
         // Slack tokens.
         p("SECRET", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+        // PEM private-key blocks (whole block, any key type).
+        p(
+            "SECRET",
+            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        ),
+        // JWTs: three base64url segments, header/payload start eyJ.
+        p(
+            "SECRET",
+            r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        ),
+        // Google API keys.
+        p("SECRET", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        // IBANs, gated by ISO 13616 mod-97. Compact or space-grouped.
+        Pattern {
+            category: "IBAN",
+            regex: Regex::new(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b")
+                .expect("built-in regex must compile"),
+            group_only: false,
+            validate: Some(is_valid_iban),
+        },
         // Generic Bearer tokens (keep the word Bearer, hide the token).
         Pattern {
             category: "SECRET",
@@ -210,6 +279,35 @@ pub fn is_luhn_valid_card(candidate: &str) -> bool {
         })
         .sum();
     sum % 10 == 0
+}
+
+/// True if `candidate` is a structurally valid IBAN: 15–34 chars,
+/// country + check digits, ISO 13616 mod-97 == 1.
+pub fn is_valid_iban(candidate: &str) -> bool {
+    let compact: String = candidate.chars().filter(|c| !c.is_whitespace()).collect();
+    if !(15..=34).contains(&compact.len())
+        || !compact[..2].chars().all(|c| c.is_ascii_uppercase())
+        || !compact[2..4].chars().all(|c| c.is_ascii_digit())
+        || !compact.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    // Rearrange: move first 4 chars to the end, letters -> 10..35.
+    let rearranged = format!("{}{}", &compact[4..], &compact[..4]);
+    let mut remainder: u32 = 0;
+    for c in rearranged.chars() {
+        let value = match c {
+            '0'..='9' => c as u32 - '0' as u32,
+            'A'..='Z' => c as u32 - 'A' as u32 + 10,
+            _ => return false,
+        };
+        remainder = if value >= 10 {
+            (remainder * 100 + value) % 97
+        } else {
+            (remainder * 10 + value) % 97
+        };
+    }
+    remainder == 1
 }
 
 #[cfg(test)]
@@ -272,6 +370,48 @@ mod tests {
         let out = redactor.redact("employee EMP-12345 approved it");
         assert_eq!(out.text, "employee <CUSTOM_1> approved it");
         assert!(Redactor::new(&["[".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn redacts_jwt_pem_google_and_iban() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let pem =
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7\n-----END RSA PRIVATE KEY-----";
+        let google = format!("AIza{}", "A".repeat(35));
+        // Canonical valid example IBAN (mod-97 == 1).
+        let iban = "DE89 3704 0044 0532 0130 00";
+        let out = redactor().redact(&format!("jwt {jwt}\n{pem}\ng {google}\niban {iban}"));
+        assert!(!out.text.contains("eyJhbGci"), "{}", out.text);
+        assert!(!out.text.contains("PRIVATE KEY"), "{}", out.text);
+        assert!(!out.text.contains("AIza"), "{}", out.text);
+        assert!(out.text.contains("<IBAN_1>"), "{}", out.text);
+        assert_eq!(out.counts_by_category()["SECRET"], 3);
+        assert_eq!(out.counts_by_category()["IBAN"], 1);
+        // Invalid IBAN (bad check digits) is left alone.
+        assert!(!is_valid_iban("DE00 3704 0044 0532 0130 00"));
+        assert!(is_valid_iban(iban));
+        let clean = redactor().redact("ref DE00 3704 0044 0532 0130 00 end");
+        assert!(clean.text.contains("DE00"), "{}", clean.text);
+    }
+
+    #[test]
+    fn patterns_file_names_categories() {
+        let dir = std::env::temp_dir().join(format!("pii-patterns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("patterns.txt");
+        std::fs::write(
+            &path,
+            "# internal ids\nEMPLOYEE_ID=EMP-\\d{5}\nTICKET-\\d+\n",
+        )
+        .unwrap();
+        let redactor = Redactor::new(&[])
+            .unwrap()
+            .with_patterns_file(&path)
+            .unwrap();
+        let out = redactor.redact("EMP-12345 opened TICKET-42");
+        assert_eq!(out.text, "<EMPLOYEE_ID_1> opened <CUSTOM_1>");
+        assert_eq!(out.counts_by_category()["EMPLOYEE_ID"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

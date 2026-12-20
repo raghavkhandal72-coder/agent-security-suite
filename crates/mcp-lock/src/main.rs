@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
-use mcp_lock::{check_tools_response, extract_tools, Lockfile};
+use mcp_lock::{check_tools_response, detailed_diff, extract_tools, Lockfile};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -59,12 +59,29 @@ enum Cmd {
         lock: PathBuf,
         #[arg(long)]
         tools_file: Option<PathBuf>,
+        /// Tolerate tools added since locking (changed tools still fail).
+        #[arg(long)]
+        allow_added: bool,
+        /// Tolerate tools removed since locking (changed tools still fail).
+        #[arg(long)]
+        allow_removed: bool,
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
             value_name = "COMMAND"
         )]
         server: Vec<String>,
+    },
+    /// Human-readable field-level diff between two saved tools/list
+    /// payloads — review exactly what a server update changed before
+    /// re-locking. Exits 2 when anything differs.
+    Diff {
+        /// Old tools/list payload JSON.
+        #[arg(long)]
+        old: PathBuf,
+        /// New tools/list payload JSON.
+        #[arg(long)]
+        new: PathBuf,
     },
     /// Transparent stdio proxy that blocks tool-list rug-pulls live.
     Proxy {
@@ -103,11 +120,13 @@ async fn main() -> Result<()> {
         Cmd::Verify {
             lock,
             tools_file,
+            allow_added,
+            allow_removed,
             server,
         } => {
             let lock = read_lockfile(&lock)?;
             let tools = load_tools(tools_file.as_deref(), &server).await?;
-            let diff = lock.diff(&tools)?;
+            let diff = lock.diff(&tools)?.tolerating(allow_added, allow_removed);
             if diff.is_empty() {
                 eprintln!(
                     "mcp-lock: OK — {} tool(s) match the lockfile",
@@ -116,9 +135,31 @@ async fn main() -> Result<()> {
                 Ok(())
             } else {
                 eprintln!("mcp-lock: TOOL SCHEMA MISMATCH — possible rug-pull:\n{diff}");
-                eprintln!("If this change is legitimate, re-run `mcp-lock lock` to accept it.");
+                eprintln!("Review it with `mcp-lock diff --old <before.json> --new <after.json>`; if legitimate, re-run `mcp-lock lock` to accept it.");
                 std::process::exit(2);
             }
+        }
+        Cmd::Diff { old, new } => {
+            let old_tools = load_tools(Some(&old), &[]).await?;
+            let new_tools = load_tools(Some(&new), &[]).await?;
+            let (added, removed, changed) = detailed_diff(&old_tools, &new_tools)?;
+            if added.is_empty() && removed.is_empty() && changed.is_empty() {
+                println!("mcp-lock diff: no tool changes");
+                return Ok(());
+            }
+            for name in &added {
+                println!("ADDED    {name}");
+            }
+            for name in &removed {
+                println!("REMOVED  {name}");
+            }
+            for change in &changed {
+                println!("CHANGED  {}", change.name);
+                for detail in &change.details {
+                    println!("           {detail}");
+                }
+            }
+            std::process::exit(2);
         }
         Cmd::Proxy { lock, server } => {
             let lock = read_lockfile(&lock)?;

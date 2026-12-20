@@ -126,6 +126,72 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from(home).join(".config").join("env-ghost")
 }
 
+/// Result of checking one secret without exposing its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretStatus {
+    pub name: String,
+    pub present: bool,
+    /// Length only — enough to spot an empty/truncated value, never
+    /// the value itself.
+    pub value_len: Option<usize>,
+}
+
+/// Verify secrets exist (and are non-empty) without printing values.
+/// Unlike [`fetch_secret`], a missing secret is reported, not an error.
+pub fn check_secrets(backend: Backend, names: &[String]) -> Result<Vec<SecretStatus>> {
+    let mut statuses = Vec::new();
+    for name in names {
+        validate_name(name)?;
+        let status = match fetch_secret(backend, name) {
+            Ok(value) => SecretStatus {
+                name: name.clone(),
+                present: !value.is_empty(),
+                value_len: Some(value.len()),
+            },
+            Err(_) => SecretStatus {
+                name: name.clone(),
+                present: false,
+                value_len: None,
+            },
+        };
+        statuses.push(status);
+    }
+    Ok(statuses)
+}
+
+/// Append one audit record (JSON line: unix timestamp, action, secret
+/// *names* only — never values) to `path`, creating parent dirs.
+pub fn append_audit(path: &std::path::Path, action: &str, names: &[String]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let record = serde_json::json!({
+        "ts_unix": timestamp,
+        "action": action,
+        "secrets": names,
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed to open audit log {}", path.display()))?;
+    writeln!(file, "{record}")
+        .with_context(|| format!("failed to write audit log {}", path.display()))
+}
+
+/// Audit-log path from `ENV_GHOST_AUDIT_LOG`, if set.
+pub fn audit_log_path() -> Option<PathBuf> {
+    std::env::var_os("ENV_GHOST_AUDIT_LOG").map(PathBuf::from)
+}
+
 pub fn registry_path() -> PathBuf {
     config_dir().join("registry.json")
 }
@@ -192,6 +258,42 @@ mod tests {
     fn missing_registry_loads_as_empty() {
         let path = std::env::temp_dir().join("env-ghost-definitely-missing-registry.json");
         assert_eq!(load_registry(&path).unwrap(), Registry::default());
+    }
+
+    #[test]
+    fn check_reports_presence_and_length_only() {
+        std::env::set_var("ENV_GHOST_CHECK_PRESENT", "abcd");
+        std::env::remove_var("ENV_GHOST_CHECK_MISSING");
+        let statuses = check_secrets(
+            Backend::Env,
+            &[
+                "ENV_GHOST_CHECK_PRESENT".into(),
+                "ENV_GHOST_CHECK_MISSING".into(),
+            ],
+        )
+        .unwrap();
+        assert!(statuses[0].present);
+        assert_eq!(statuses[0].value_len, Some(4));
+        assert!(!statuses[1].present);
+        assert_eq!(statuses[1].value_len, None);
+        std::env::remove_var("ENV_GHOST_CHECK_PRESENT");
+        assert!(check_secrets(Backend::Env, &["1BAD".into()]).is_err());
+    }
+
+    #[test]
+    fn audit_log_records_names_never_values() {
+        let dir = std::env::temp_dir().join(format!("env-ghost-audit-{}", std::process::id()));
+        let path = dir.join("audit.jsonl");
+        append_audit(&path, "run", &["API_KEY".into()]).unwrap();
+        append_audit(&path, "check", &["API_KEY".into(), "TOKEN".into()]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["action"], "run");
+        assert_eq!(first["secrets"][0], "API_KEY");
+        assert!(first["ts_unix"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

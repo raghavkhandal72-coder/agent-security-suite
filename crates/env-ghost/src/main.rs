@@ -18,8 +18,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 use env_ghost::{
-    delete_secret, fetch_secret, load_registry, registry_path, save_registry, store_secret,
-    validate_name, Backend,
+    append_audit, audit_log_path, check_secrets, delete_secret, fetch_secret, load_registry,
+    registry_path, save_registry, store_secret, validate_name, Backend,
 };
 
 #[derive(Debug, Parser)]
@@ -59,6 +59,15 @@ enum Cmd {
     Delete { name: String },
     /// List stored secret names (never values).
     List,
+    /// Verify secrets exist without printing values (CI pre-flight).
+    /// With no names, checks everything in the registry. Exits 2 if
+    /// any are missing or empty.
+    Check {
+        /// Secret names to check (default: all registered names).
+        names: Vec<String>,
+        #[arg(long, default_value = "keychain")]
+        backend: Backend,
+    },
 }
 
 fn main() -> Result<()> {
@@ -72,7 +81,50 @@ fn main() -> Result<()> {
         Cmd::Set { name } => set(&name),
         Cmd::Delete { name } => delete(&name),
         Cmd::List => list(),
+        Cmd::Check { names, backend } => check(&names, backend),
     }
+}
+
+fn audit(action: &str, names: &[String]) {
+    if let Some(path) = audit_log_path() {
+        if let Err(err) = append_audit(&path, action, names) {
+            eprintln!("env-ghost: warning: audit log failed: {err:#}");
+        }
+    }
+}
+
+fn check(names: &[String], backend: Backend) -> Result<()> {
+    let names = if names.is_empty() {
+        load_registry(&registry_path())?.names
+    } else {
+        names.to_vec()
+    };
+    if names.is_empty() {
+        bail!("no secrets to check (registry is empty; pass names explicitly)");
+    }
+    let statuses = check_secrets(backend, &names)?;
+    audit("check", &names);
+    let mut missing = 0;
+    for status in &statuses {
+        if status.present {
+            println!(
+                "OK      {} ({} chars)",
+                status.name,
+                status.value_len.unwrap_or(0)
+            );
+        } else {
+            missing += 1;
+            println!("MISSING {}", status.name);
+        }
+    }
+    if missing > 0 {
+        eprintln!(
+            "env-ghost: {missing} of {} secret(s) missing",
+            statuses.len()
+        );
+        std::process::exit(2);
+    }
+    Ok(())
 }
 
 fn run(secrets: &[String], backend: Backend, command: &[String]) -> Result<()> {
@@ -83,6 +135,7 @@ fn run(secrets: &[String], backend: Backend, command: &[String]) -> Result<()> {
         envs.push((name.clone(), fetch_secret(backend, name)?));
     }
 
+    audit("run", secrets);
     let (program, args) = command.split_first().context("no command given")?;
     let mut child = Command::new(program)
         .args(args)
@@ -128,6 +181,7 @@ fn set(name: &str) -> Result<()> {
     let mut registry = load_registry(&path)?;
     registry.add(name);
     save_registry(&path, &registry)?;
+    audit("set", std::slice::from_ref(&name.to_owned()));
     eprintln!("env-ghost: stored {name} in the OS keychain");
     Ok(())
 }
@@ -140,6 +194,7 @@ fn delete(name: &str) -> Result<()> {
     let removed_from_registry = registry.remove(name);
     save_registry(&path, &registry)?;
     if removed_from_keychain || removed_from_registry {
+        audit("delete", std::slice::from_ref(&name.to_owned()));
         eprintln!("env-ghost: deleted {name}");
         Ok(())
     } else {

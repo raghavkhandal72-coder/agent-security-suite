@@ -50,11 +50,20 @@ enum Cmd {
         /// Extra redaction regex (repeatable).
         #[arg(long = "custom-regex")]
         custom_regex: Vec<String>,
+        /// File of extra patterns, one per line (`CATEGORY=regex` or
+        /// bare regex; `#` comments allowed).
+        #[arg(long)]
+        patterns_file: Option<PathBuf>,
     },
     /// Redact stdin to stdout (pipeline use).
     Filter {
         #[arg(long = "custom-regex")]
         custom_regex: Vec<String>,
+        #[arg(long)]
+        patterns_file: Option<PathBuf>,
+        /// Print per-category redaction counts to stderr.
+        #[arg(long)]
+        stats: bool,
         /// Also write the placeholder map JSON to this file.
         #[arg(long)]
         map_out: Option<PathBuf>,
@@ -72,13 +81,34 @@ async fn main() -> Result<()> {
     match args.command {
         Cmd::Filter {
             custom_regex,
+            patterns_file,
+            stats,
             map_out,
         } => {
-            let redactor = Redactor::new(&custom_regex)?;
+            let mut redactor = Redactor::new(&custom_regex)?;
+            if let Some(path) = &patterns_file {
+                redactor = redactor.with_patterns_file(path)?;
+            }
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let redacted = redactor.redact(&input);
             print!("{}", redacted.text);
+            if stats {
+                let counts: Vec<String> = redacted
+                    .counts_by_category()
+                    .iter()
+                    .map(|(cat, n)| format!("{cat}={n}"))
+                    .collect();
+                eprintln!(
+                    "pii-shield: redacted {} value(s){}",
+                    redacted.map.len(),
+                    if counts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", counts.join(", "))
+                    }
+                );
+            }
             if let Some(path) = map_out {
                 std::fs::write(&path, serde_json::to_string_pretty(&redacted.map)?)
                     .with_context(|| format!("failed to write {}", path.display()))?;
@@ -99,11 +129,13 @@ async fn main() -> Result<()> {
             listen,
             upstream,
             custom_regex,
+            patterns_file,
         } => {
             serve(
                 &listen,
                 upstream.trim_end_matches('/').to_owned(),
                 &custom_regex,
+                patterns_file.as_deref(),
             )
             .await
         }
@@ -116,9 +148,18 @@ struct ProxyState {
     client: reqwest::Client,
 }
 
-async fn serve(listen: &str, upstream: String, custom_regex: &[String]) -> Result<()> {
+async fn serve(
+    listen: &str,
+    upstream: String,
+    custom_regex: &[String],
+    patterns_file: Option<&std::path::Path>,
+) -> Result<()> {
+    let mut redactor = Redactor::new(custom_regex)?;
+    if let Some(path) = patterns_file {
+        redactor = redactor.with_patterns_file(path)?;
+    }
     let state = Arc::new(ProxyState {
-        redactor: Redactor::new(custom_regex)?,
+        redactor,
         upstream,
         client: reqwest::Client::new(),
     });

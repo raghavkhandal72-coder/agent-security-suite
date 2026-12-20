@@ -4,7 +4,7 @@
 //! Coding agents sometimes hallucinate package names that do not exist;
 //! attackers register those names with malicious code ("slopsquatting").
 //! This crate extracts dependencies from `package.json`,
-//! `requirements.txt`, and `Cargo.toml`, then flags:
+//! `requirements.txt`, `Cargo.toml`, and `go.mod`, then flags:
 //!
 //! - **Typosquats** of well-known packages (Levenshtein distance 1, or 2
 //!   for longer names) — e.g. `reqeusts`, `expresss`.
@@ -23,6 +23,7 @@ pub enum Ecosystem {
     Npm,
     PyPi,
     Crates,
+    Go,
 }
 
 impl Ecosystem {
@@ -31,6 +32,7 @@ impl Ecosystem {
             Ecosystem::Npm => "npm",
             Ecosystem::PyPi => "pypi",
             Ecosystem::Crates => "crates.io",
+            Ecosystem::Go => "go",
         }
     }
 }
@@ -72,7 +74,7 @@ impl Assessment {
 /// Find manifest files at `path` (a file, or a directory scanned
 /// recursively, skipping `.git`, `target`, and `node_modules`).
 pub fn find_manifests(path: &Path) -> Vec<PathBuf> {
-    const NAMES: [&str; 3] = ["package.json", "requirements.txt", "Cargo.toml"];
+    const NAMES: [&str; 4] = ["package.json", "requirements.txt", "Cargo.toml", "go.mod"];
     if path.is_file() {
         return vec![path.to_path_buf()];
     }
@@ -110,11 +112,13 @@ pub fn parse_manifest(path: &Path) -> Result<Vec<Dependency>> {
         Some("package.json") => parse_package_json(&text)?,
         Some("requirements.txt") => parse_requirements_txt(&text),
         Some("Cargo.toml") => parse_cargo_toml(&text),
+        Some("go.mod") => parse_go_mod(&text),
         other => anyhow::bail!("unsupported manifest: {}", other.unwrap_or("<unknown>")),
     };
     let ecosystem = match path.file_name().and_then(|n| n.to_str()) {
         Some("package.json") => Ecosystem::Npm,
         Some("requirements.txt") => Ecosystem::PyPi,
+        Some("go.mod") => Ecosystem::Go,
         _ => Ecosystem::Crates,
     };
     Ok(names
@@ -207,6 +211,39 @@ pub fn parse_cargo_toml(text: &str) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// Extract module paths from `go.mod`: single-line `require x v1.2.3`
+/// and `require ( ... )` blocks. `replace`/`exclude`/`module` lines
+/// and `// indirect` comments are handled (indirect deps are still
+/// installed, so they are still checked).
+pub fn parse_go_mod(text: &str) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    let mut in_require_block = false;
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_require_block {
+            if line == ")" {
+                in_require_block = false;
+                continue;
+            }
+            if let Some(module) = line.split_whitespace().next() {
+                names.insert(module.to_owned());
+            }
+            continue;
+        }
+        if line == "require (" {
+            in_require_block = true;
+        } else if let Some(rest) = line.strip_prefix("require ") {
+            if let Some(module) = rest.split_whitespace().next() {
+                names.insert(module.to_owned());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// PyPI names are case-insensitive with `-`/`_`/`.` equivalence (PEP 503).
 pub fn normalize_pypi(name: &str) -> String {
     name.to_ascii_lowercase().replace(['_', '.'], "-")
@@ -239,6 +276,9 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
 pub fn typosquat_of(ecosystem: Ecosystem, name: &str) -> Option<&'static str> {
     let normalized = match ecosystem {
         Ecosystem::PyPi => normalize_pypi(name),
+        // Go modules are paths; squatting targets the final segment
+        // (e.g. github.com/spf13/cobraa). Exact popular modules pass.
+        Ecosystem::Go => name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase(),
         _ => name.to_ascii_lowercase(),
     };
     let popular = popular_packages(ecosystem);
@@ -506,6 +546,65 @@ pub fn popular_packages(ecosystem: Ecosystem) -> &'static [&'static str] {
             "rand-core",
             "getrandom",
         ],
+        // Final path segments of widely-used Go modules.
+        Ecosystem::Go => &[
+            "cobra",
+            "viper",
+            "gin",
+            "echo",
+            "fiber",
+            "mux",
+            "chi",
+            "testify",
+            "zap",
+            "logrus",
+            "gorm",
+            "sqlx",
+            "redis",
+            "kafka-go",
+            "grpc",
+            "protobuf",
+            "uuid",
+            "jwt",
+            "casbin",
+            "prometheus",
+            "client-go",
+            "controller-runtime",
+            "aws-sdk-go",
+            "aws-sdk-go-v2",
+            "mongo-driver",
+            "pgx",
+            "ent",
+            "wire",
+            "mock",
+            "pflag",
+            "afero",
+            "cast",
+            "mapstructure",
+            "yaml",
+            "toml",
+            "websocket",
+            "validator",
+            "cron",
+            "sarama",
+            "nats.go",
+            "go-redis",
+            "resty",
+            "colly",
+            "chromedp",
+            "bubbletea",
+            "lipgloss",
+            "hugo",
+            "terraform",
+            "kubernetes",
+            "docker",
+            "containerd",
+            "etcd",
+            "consul",
+            "vault",
+            "nomad",
+            "packer",
+        ],
     }
 }
 
@@ -552,6 +651,30 @@ mod tests {
             "[package]\nname=\"x\"\n[dependencies]\nserde={version=\"1\"}\ntokio=\"1\"\n[dev-dependencies]\ncriterion=\"0.5\"\n[dependencies.clap]\nversion=\"4\"\n",
         );
         assert_eq!(cargo, ["clap", "criterion", "serde", "tokio"]);
+    }
+
+    #[test]
+    fn parses_go_mod_and_flags_segment_typosquats() {
+        let deps = parse_go_mod(
+            "module example.com/app\n\ngo 1.22\n\nrequire github.com/spf13/cobra v1.8.0\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.9.1\n\tgithub.com/stretchr/testify v1.8.4 // indirect\n)\n\nreplace example.com/old => ./local\n",
+        );
+        assert_eq!(
+            deps,
+            [
+                "github.com/gin-gonic/gin",
+                "github.com/spf13/cobra",
+                "github.com/stretchr/testify"
+            ]
+        );
+        assert_eq!(
+            typosquat_of(Ecosystem::Go, "github.com/spf13/cobraa"),
+            Some("cobra")
+        );
+        assert_eq!(typosquat_of(Ecosystem::Go, "github.com/spf13/cobra"), None);
+        assert_eq!(
+            typosquat_of(Ecosystem::Go, "example.com/my-internal-lib"),
+            None
+        );
     }
 
     #[test]
