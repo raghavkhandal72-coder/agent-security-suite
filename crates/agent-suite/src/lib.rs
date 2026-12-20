@@ -9,6 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod doctor;
+
 use anyhow::{bail, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -186,8 +188,8 @@ pub fn load(opts: &LoadOptions) -> Dashboard {
                 policy = loaded;
                 right.push(plain(format!("  {}", p.display())));
                 right.push(plain(format!(
-                    "  mcp_lock.block_schema_changes = {:?}",
-                    policy.mcp_lock.block_schema_changes
+                    "  mcp_lock.block_schema_changes = {:?}  preset = {:?}",
+                    policy.mcp_lock.block_schema_changes, policy.mcp_lock.preset
                 )));
                 right.push(plain(format!(
                     "  slop_guard.offline = {:?}  warn_only = {:?}",

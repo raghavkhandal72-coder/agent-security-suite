@@ -31,6 +31,10 @@ pub struct McpLockPolicy {
     pub block_schema_changes: Option<bool>,
     pub allow_added: Option<bool>,
     pub allow_removed: Option<bool>,
+    /// Enforcement preset: "strict" | "balanced" | "relaxed"
+    /// (validated at parse time; CLI `--preset` overrides this,
+    /// which overrides the preset stored in the lockfile).
+    pub preset: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -102,6 +106,18 @@ impl Policy {
                 }
                 ("mcp_lock", "allow_removed") => {
                     policy.mcp_lock.allow_removed = Some(parse_bool(value).context(ctx())?)
+                }
+                ("mcp_lock", "preset") => {
+                    let preset = parse_string(value).context(ctx())?;
+                    match preset.as_str() {
+                        "strict" | "balanced" | "relaxed" => {
+                            policy.mcp_lock.preset = Some(preset)
+                        }
+                        other => bail!(
+                            "line {}: [mcp_lock] preset must be strict|balanced|relaxed, got `{other}`",
+                            lineno + 1
+                        ),
+                    }
                 }
                 ("pii_shield", "redact") => {
                     policy.pii_shield.redact = parse_string_array(value)
@@ -338,6 +354,7 @@ mod tests {
             [mcp_lock]
             block_schema_changes = true
             allow_added = false
+            preset = "balanced"
 
             [pii_shield]
             redact = ["SECRET", "email"]
@@ -355,6 +372,7 @@ mod tests {
         .unwrap();
         assert_eq!(p.mcp_lock.block_schema_changes, Some(true));
         assert_eq!(p.mcp_lock.allow_added, Some(false));
+        assert_eq!(p.mcp_lock.preset.as_deref(), Some("balanced"));
         assert_eq!(p.pii_shield.redact, vec!["SECRET", "EMAIL"]);
         assert_eq!(
             p.pii_shield.patterns_file.as_deref(),
@@ -372,6 +390,8 @@ mod tests {
         assert!(Policy::parse("allow_added = true").is_err());
         assert!(Policy::parse("[slop_guard]\nmin_package_age_days = -1").is_err());
         assert!(Policy::parse("[pii_shield]\nredact = [SECRET]").is_err());
+        assert!(Policy::parse("[mcp_lock]\npreset = \"yolo\"").is_err());
+        assert!(Policy::parse("[mcp_lock]\npreset = relaxed").is_err());
     }
 
     #[test]

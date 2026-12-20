@@ -43,6 +43,22 @@ enum Command {
         #[arg(long)]
         lock: Option<PathBuf>,
     },
+    /// Health check: binaries on PATH, policy.toml, mcp.lock,
+    /// audit chain, keychain. Exits nonzero on failures.
+    Doctor {
+        /// Project directory to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// Skip the OS keychain probe (headless CI).
+        #[arg(long)]
+        skip_keychain: bool,
+    },
 }
 
 /// RAII terminal restore: runs on normal exit, early return, and
@@ -70,6 +86,27 @@ fn main() -> Result<()> {
             audit_log,
             lock,
         }),
+        Command::Doctor {
+            path,
+            policy,
+            audit_log,
+            lock,
+            skip_keychain,
+        } => {
+            let checks = agent_suite::doctor::run_doctor(&agent_suite::doctor::DoctorOptions {
+                path,
+                policy,
+                audit_log,
+                lock,
+                path_env: None,
+                skip_keychain,
+            });
+            print!("{}", agent_suite::doctor::render_table(&checks));
+            if agent_suite::doctor::has_failures(&checks) {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
     }
 }
 
