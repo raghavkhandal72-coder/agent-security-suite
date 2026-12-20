@@ -11,6 +11,8 @@
 //! lockfile and blocks execution on mismatch. Logs go to stderr only;
 //! stdout is reserved for MCP protocol traffic.
 
+mod init;
+
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -98,6 +100,24 @@ enum Cmd {
     AuditVerify {
         #[arg(long)]
         audit_log: PathBuf,
+    },
+    /// 1-command auto-setup: wrap every MCP server in a client
+    /// config (Claude/Cursor/Codex/VS Code) with `mcp-lock proxy`.
+    /// Backs up the config first; idempotent.
+    Init {
+        /// MCP client whose config to update.
+        #[arg(long, value_enum)]
+        client: init::Client,
+        /// Config file path (default: the client's standard location).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Show what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Lockfile the wrapped proxy should use (default: mcp.lock,
+        /// the proxy's own default — run `mcp-lock lock` per server).
+        #[arg(long)]
+        lock: Option<PathBuf>,
     },
     /// Transparent stdio proxy that blocks tool-list rug-pulls live.
     Proxy {
@@ -234,6 +254,33 @@ async fn main() -> Result<()> {
                 }
             }
             std::process::exit(2);
+        }
+        Cmd::Init {
+            client,
+            config,
+            dry_run,
+            lock,
+        } => {
+            let mut wrap_prefix = vec!["proxy".to_string()];
+            if let Some(lock) = lock {
+                wrap_prefix.push("--lock".into());
+                wrap_prefix.push(lock.display().to_string());
+            }
+            let opts = init::InitOptions {
+                client,
+                config,
+                dry_run,
+                wrap_prefix,
+            };
+            let report = init::run_init("mcp-lock", &opts)?;
+            print!("{}", init::render_report("mcp-lock", &opts, &report));
+            if !dry_run && !report.wrapped.is_empty() {
+                eprintln!(
+                    "note: wrapped servers verify against mcp.lock by default — \
+                     run `mcp-lock lock -- <server command>` once per server first"
+                );
+            }
+            Ok(())
         }
         Cmd::Proxy { lock, server } => {
             let lock = read_lockfile(&lock)?;
