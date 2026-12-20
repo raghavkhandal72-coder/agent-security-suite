@@ -463,6 +463,34 @@ pub fn ensure_gitignored(env_path: &std::path::Path) -> Result<bool> {
     Ok(true)
 }
 
+/// POSIX single-quote escaping for shell export lines.
+pub fn shell_escape(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// `export NAME='value'` lines for direnv / `eval`. Values go only
+/// to the stdout of the explicit `env-ghost direnv` command.
+pub fn direnv_exports(backend: Backend, names: &[String]) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for name in names {
+        let value = fetch_secret(backend, name)?;
+        lines.push(format!("export {name}={}", shell_escape(&value)));
+    }
+    Ok(lines)
+}
+
+/// Is the OS keychain backend reachable? A missing probe entry means
+/// reachable; any other error means the backend is unavailable
+/// (headless Linux without Secret Service, locked keychain, ...).
+pub fn keychain_reachable() -> Result<()> {
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, "__env_ghost_probe__")
+        .context("failed to access the OS keychain")?;
+    match entry.get_password() {
+        Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(err) => Err(err).context("OS keychain backend unavailable"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +644,16 @@ mod tests {
         shred_file(&env_path).unwrap();
         assert!(!env_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_escape_and_direnv_exports() {
+        assert_eq!(shell_escape("plain"), "'plain'");
+        assert_eq!(shell_escape("a'b"), "'a'\\''b'");
+        assert_eq!(shell_escape("$(rm -rf /)"), "'$(rm -rf /)'");
+        std::env::set_var("ENV_GHOST_DIRENV_TEST", "s3cr3t'val");
+        let lines = direnv_exports(Backend::Env, &["ENV_GHOST_DIRENV_TEST".into()]).unwrap();
+        assert_eq!(lines, ["export ENV_GHOST_DIRENV_TEST='s3cr3t'\\''val'"]);
+        std::env::remove_var("ENV_GHOST_DIRENV_TEST");
     }
 }
