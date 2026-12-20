@@ -22,7 +22,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
 use slop_guard::{
-    assess_offline, find_manifests, parse_manifest, Assessment, Dependency, Ecosystem, Finding,
+    assess_offline, audit_cargo_lock, find_manifests, parse_manifest, Assessment, Dependency,
+    Ecosystem, Finding,
 };
 use suite_policy::{append_audit_opt, resolve_audit_path, Policy};
 
@@ -71,6 +72,12 @@ enum Cmd {
         /// Output format: human text or machine-readable JSON (CI).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        /// Also audit the full resolved Cargo.lock graph (transitive
+        /// crates included) with offline heuristics. Publish-age
+        /// policy cannot be verified from a lockfile and is reported
+        /// as unverified, never silently passed.
+        #[arg(long)]
+        transitive: bool,
     },
 }
 
@@ -92,6 +99,7 @@ fn main() -> Result<()> {
         audit_log,
         warn_only,
         format,
+        transitive,
     } = args.command;
 
     let policy = Policy::load_opt(policy.as_deref())?;
@@ -107,7 +115,7 @@ fn main() -> Result<()> {
     let allowlist_path = allowlist.or_else(|| policy.slop_guard.allowlist.clone());
     let allowlist = load_allowlist(allowlist_path.as_deref())?;
     let manifests = find_manifests(&path);
-    if manifests.is_empty() {
+    if manifests.is_empty() && !transitive {
         eprintln!(
             "slop-guard: no package.json / requirements.txt / Cargo.toml / go.mod / Package.swift / Package.resolved found under {}",
             path.display()
@@ -167,11 +175,17 @@ fn main() -> Result<()> {
         OutputFormat::Json => report_json(&assessments, dependencies.len(), skipped, offline),
     }
 
-    let blocked_names: Vec<String> = assessments
+    let mut transitive_blocked: Vec<String> = Vec::new();
+    if transitive {
+        transitive_blocked = run_transitive(&path, format)?;
+    }
+
+    let mut blocked_names: Vec<String> = assessments
         .iter()
         .filter(|a| a.is_blocked())
         .map(|a| format!("{}:{}", a.dependency.ecosystem.label(), a.dependency.name))
         .collect();
+    blocked_names.extend(transitive_blocked);
     append_audit_opt(
         audit_path.as_deref(),
         "slop-guard",
@@ -192,6 +206,93 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Audit Cargo.lock (at `path`, or `<path>/Cargo.lock`) transitively.
+/// Returns blocked `crates:name` entries for exit-code handling.
+fn run_transitive(path: &std::path::Path, format: OutputFormat) -> Result<Vec<String>> {
+    let lock = if path.file_name().is_some_and(|n| n == "Cargo.lock") {
+        path.to_path_buf()
+    } else {
+        path.join("Cargo.lock")
+    };
+    if !lock.exists() {
+        eprintln!(
+            "slop-guard: --transitive given but no Cargo.lock at {}",
+            lock.display()
+        );
+        std::process::exit(2);
+    }
+    let report = audit_cargo_lock(&lock)?;
+    let blocked: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.assessment.is_blocked())
+        .map(|f| format!("crates:{}", f.assessment.dependency.name))
+        .collect();
+    match format {
+        OutputFormat::Text => {
+            for f in &report.findings {
+                for finding in &f.assessment.findings {
+                    let (level, message) = match finding {
+                        Finding::Blocked(m) => ("BLOCKED", m),
+                        Finding::Warning(m) => ("warning", m),
+                    };
+                    println!(
+                        "[{level}] crates:{} {} (depth {}, via {}) — {message}",
+                        f.assessment.dependency.name,
+                        f.version,
+                        f.depth,
+                        f.chain.join(" -> ")
+                    );
+                }
+            }
+            println!(
+                "slop-guard transitive: {} packages ({} direct, {} transitive) — {} blocked;                  publish age unverified offline for {} registry package(s) (Cargo.lock has no dates)",
+                report.total_packages,
+                report.direct,
+                report.transitive,
+                blocked.len(),
+                report.age_unverified
+            );
+        }
+        OutputFormat::Json => {
+            let findings: Vec<Value> = report
+                .findings
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "name": f.assessment.dependency.name,
+                        "version": f.version,
+                        "depth": f.depth,
+                        "chain": f.chain,
+                        "blocked": f.assessment.is_blocked(),
+                        "findings": f.assessment.findings.iter().map(|x| match x {
+                            Finding::Blocked(m) => serde_json::json!({"level":"blocked","message":m}),
+                            Finding::Warning(m) => serde_json::json!({"level":"warning","message":m}),
+                        }).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "tool": "slop-guard",
+                    "transitive": {
+                        "lockfile": lock.display().to_string(),
+                        "total_packages": report.total_packages,
+                        "direct": report.direct,
+                        "transitive": report.transitive,
+                        "blocked": blocked.len(),
+                        "age_unverified": report.age_unverified,
+                        "findings": findings,
+                    }
+                }))
+                .expect("JSON report serializes")
+            );
+        }
+    }
+    Ok(blocked)
 }
 
 fn load_allowlist(path: Option<&std::path::Path>) -> Result<BTreeSet<String>> {
