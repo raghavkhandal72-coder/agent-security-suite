@@ -20,3 +20,14 @@ serde.workspace = true
 serde_json.workspace = true
 keyring.workspace = true
 rpassword.workspace = true
+
+# cargo-binstall: suite releases ship ONE bundle archive
+# (agent-security-suite-v<version>-<target>.tar.gz/.zip) containing all
+# suite binaries at the root; bin-dir selects this crate's binary.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/agent-security-suite-v{ version }-{ target }.{ archive-format }"
+bin-dir = "env-ghost{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

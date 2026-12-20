@@ -1,15 +1,18 @@
 [package]
-name = "slop-guard"
+name = "slopsquat-guard"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+keywords = ["slopsquatting", "typosquatting", "supply-chain", "security"]
+categories = ["command-line-utilities", "development-tools"]
+readme = "README.md"
 description = "Blocks AI-hallucinated (slopsquatted) packages before they are installed"
 
 [dependencies]
-suite-policy = { path = "../suite-policy" }
+suite-policy = { package = "agent-security-suite-policy", version = "0.2.0", path = "../suite-policy" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -18,3 +21,22 @@ reqwest.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lib]
+name = "slop_guard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "slop-guard"
+path = "src/main.rs"
+
+# cargo-binstall: suite releases ship ONE bundle archive
+# (agent-security-suite-v<version>-<target>.tar.gz/.zip) containing all
+# suite binaries at the root; bin-dir selects this crate's binary.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/agent-security-suite-v{ version }-{ target }.{ archive-format }"
+bin-dir = "slop-guard{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
