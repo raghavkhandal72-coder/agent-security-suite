@@ -381,14 +381,22 @@ blocks PRs that add hallucinated/typosquatted packages. Pair it with a
 GitHub Marketplace; use it via `uses: raghavkhandal72-coder/agent-security-suite@v0.2.0`.)
 
 `slop-guard` also ships as a pre-commit hook
-([`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml), needs the binary on
-PATH):
+([`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml)). It runs whenever a
+dependency manifest (`package.json`, `requirements.txt`, `Cargo.toml`,
+`go.mod`, `Package.swift`, `Package.resolved`) is staged and blocks the
+commit on slopsquatted/typosquatted packages. The hook builds
+`crates/slop-guard` from the pinned checkout on first run (Cargo
+required; the workspace root is a virtual manifest, so pre-commit's
+`language: rust` cannot install it directly). Defaults to `--offline`
+heuristics — no registry calls in the commit path:
 
 ```yaml
-- repo: https://github.com/raghavkhandal72-coder/agent-security-suite
-  rev: v0.2.0
-  hooks:
-    - id: slop-guard
+repos:
+  - repo: https://github.com/raghavkhandal72-coder/agent-security-suite
+    rev: main  # hook improvements land on main; pin the next release tag once cut (v0.2.0 has the older hook)
+    hooks:
+      - id: slop-guard
+        # args: [check, .]  # full registry verification instead of --offline
 ```
 
 ## Threat model & non-goals

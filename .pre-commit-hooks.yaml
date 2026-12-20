@@ -1,13 +1,19 @@
-# slop-guard as a pre-commit hook. Requires the `slop-guard` binary on
-# PATH (cargo install --git https://github.com/raghavkhandal72-coder/agent-security-suite slop-guard).
-# Consumer usage (.pre-commit-config.yaml):
-#   - repo: https://github.com/raghavkhandal72-coder/agent-security-suite
-#     rev: v0.1.0
-#     hooks:
-#       - id: slop-guard
 - id: slop-guard
-  name: slop-guard (block slopsquatted packages)
-  entry: slop-guard check --offline
-  language: system
+  name: slop-guard (block slopsquatted / typosquatted packages)
+  description: >-
+    Blocks AI-hallucinated (slopsquatted) and typosquatted packages in
+    package.json, requirements.txt, Cargo.toml, go.mod, Package.swift
+    and Package.resolved. Exits non-zero when a package is blocked.
+    Defaults to --offline (heuristics only, no registry calls in the
+    commit path); override args in your config, e.g.
+    args: [check, .], for full registry verification.
+  # Virtual workspace root: pre-commit `language: rust` cannot install
+  # it, so a script builds crates/slop-guard from this checkout.
+  entry: scripts/pre-commit-slop-guard.sh
+  language: script
+  # slop-guard takes a single path, not a file list, so the hook scans
+  # the repo root whenever a dependency manifest is staged.
   pass_filenames: false
-  files: '(package\.json|requirements.*\.txt|Cargo\.toml|go\.mod)$'
+  args: [check, --offline, .]
+  files: (^|/)(package\.json|requirements[^/]*\.txt|Cargo\.toml|go\.mod|Package\.swift|Package\.resolved)$
+  types: [file]
