@@ -1,0 +1,13 @@
+# slop-guard as a pre-commit hook. Requires the `slop-guard` binary on
+# PATH (cargo install --git https://github.com/raghavkhandal72-coder/agent-security-suite slop-guard).
+# Consumer usage (.pre-commit-config.yaml):
+#   - repo: https://github.com/raghavkhandal72-coder/agent-security-suite
+#     rev: v0.1.0
+#     hooks:
+#       - id: slop-guard
+- id: slop-guard
+  name: slop-guard (block slopsquatted packages)
+  entry: slop-guard check --offline
+  language: system
+  pass_filenames: false
+  files: '(package\.json|requirements.*\.txt|Cargo\.toml|go\.mod)$'

@@ -58,7 +58,23 @@ flowchart TB
 
 ## Verification
 
-44/44 workspace tests (unit + CLI integration per crate), `cargo clippy
+51/51 workspace tests (unit + CLI integration per crate), `cargo clippy
 --all-targets --workspace -- -D warnings` clean, rustfmt clean, docs build
 with `-D warnings`. CI runs on Linux/macOS/Windows; release archives for
 Linux x86_64, macOS arm64/x86_64 and Windows are built on `v*` tags.
+
+
+## Shared policy + audit (`crates/suite-policy`)
+
+All four binaries depend on the internal `suite-policy` crate:
+a strict minimal-TOML parser for the unified `policy.toml`
+(unknown sections/keys are errors) and the hash-chained audit log.
+Each audit entry is one JSON line `{ts, tool, event, details,
+prev_hash, hash}`, `hash = SHA256(prev_hash + "\n" + canonical
+entry-without-hash)` with sorted-key JSON as the canonical form and a
+zero genesis hash. `verify_chain` recomputes every link, so edits,
+deletions, and reordering are all detected (`mcp-lock audit-verify`).
+Details are restricted to counts/names/package names by construction
+at each call site. Precedence everywhere: CLI flag > policy value >
+built-in default (env-ghost audit: `--audit-log` > policy >
+`ENV_GHOST_AUDIT_LOG`).
