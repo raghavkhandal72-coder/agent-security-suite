@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- slop-guard pre-commit hook reworked: was `language: system`
+  (binary had to be on PATH) with a stale rev note; now
+  `language: script` via `scripts/pre-commit-slop-guard.sh`, which
+  builds `crates/slop-guard` from the pinned checkout on first run
+  (virtual workspace root cannot use pre-commit `language: rust` —
+  verified, it errors). `files:` filter now also covers
+  `Package.swift`/`Package.resolved`; defaults `--offline`.
+  Verified with real `pre-commit try-repo`: typosquat fixture
+  blocked, clean fixture passes.
+
 ### Added
 - `agent-suite tui [PATH]` — new crate/binary: dark Codex-style
   2-pane TUI (ratatui + crossterm). Left: slop-guard findings
