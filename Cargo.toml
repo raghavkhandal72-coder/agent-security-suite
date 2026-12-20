@@ -6,6 +6,7 @@ members = [
     "crates/env-ghost",
     "crates/slop-guard",
     "crates/suite-policy",
+    "crates/agent-suite",
 ]
 
 [workspace.package]
