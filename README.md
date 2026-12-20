@@ -179,6 +179,29 @@ $ echo $?
 disappearing (for servers that legitimately grow), but a *changed*
 description or schema always fails — that is the rug-pull.
 
+**Policy presets** (`--preset` on `lock` / `verify` / `proxy` / `init`,
+or `[mcp_lock] preset` in `policy.toml`): how much drift is tolerated
+before blocking.
+
+| Preset | Description-only edit | Structural change (schema/args/URI/MIME, added/removed) | Removed tool |
+|---|---|---|---|
+| `strict` (default) | block | block | block |
+| `balanced` | warn | block | block |
+| `relaxed` | warn | warn | **block** |
+
+```sh
+mcp-lock lock --preset balanced -- npx -y some-mcp-server  # stored in mcp.lock
+mcp-lock init --client cursor --preset balanced           # baked into proxy command
+mcp-lock verify --preset strict -- npx -y some-mcp-server # one-run override
+```
+
+Resolution order: CLI `--preset` > `policy.toml` > preset stored in the
+lockfile > `strict`. The stored preset is covered by the lockfile's
+overall hash, so editing it down in the file is detected as tampering.
+Description-only vs structural is decided by a second, structural hash
+per entry (surface minus description/title text); old lockfiles without
+structural hashes treat every change as structural (conservative).
+
 **Pairing with mcp-keepalive:** stack the proxies —
 `mcp-keepalive -- mcp-lock proxy --lock mcp.lock -- <server>` — keepalive
 handles crashes/restarts, mcp-lock enforces schema integrity across them.
@@ -227,12 +250,20 @@ $ echo "EMP-12345 iban DE89 3704 0044 0532 0130 00 mail a@example.com" \
 pii-shield: redacted 3 value(s) (EMAIL=1, EMPLOYEE_ID=1, IBAN=1)
 ```
 
+**Providers:** OpenAI, Anthropic, **Gemini** (`contents[].parts[].text`,
+`streamGenerateContent`) and **Ollama** (`/api/chat`, `/api/generate`)
+shapes are auto-detected by path/body and redacted field-by-field with
+stable placeholders across fields (Gemini `inlineData` and other
+non-text parts are left untouched); unknown shapes fall back to
+whole-body redaction.
+
 **Streaming:** SSE (`text/event-stream`) responses — the default for
-Claude Code, Cursor, Codex and the OpenAI/Anthropic SDKs — are forwarded
+Claude Code, Cursor, Codex and the OpenAI/Anthropic/Gemini SDKs — and
+Ollama NDJSON (`application/x-ndjson`) streams are forwarded
 incrementally with placeholders restored live, including placeholders
-split across network chunks or delta events (`<EMA` + `IL_1>`). Only a
-trailing partial placeholder is ever held back; the body is never
-buffered whole.
+split across network chunks, delta events or NDJSON lines (`<EMA` +
+`IL_1>`). Only a trailing partial placeholder is ever held back; the
+body is never buffered whole.
 
 **Limitations (honestly):** request bodies are buffered (chunked
 request bodies are rejected). Only bodies are redacted; headers
@@ -342,6 +373,7 @@ Start from [`policy.example.toml`](policy.example.toml):
 [mcp_lock]
 block_schema_changes = true   # false = warn-only during rollout
 allow_added = false
+preset = "balanced"           # strict | balanced | relaxed
 
 [pii_shield]
 redact = ["SECRET", "EMAIL", "CARD", "PHONE", "IBAN"]
@@ -488,11 +520,11 @@ Terminal state is restored on exit and on panic; non-TTY runs
 
 ## Proof
 
-**78/78 tests passing** (`cargo test --workspace`), clippy clean with
+**94/94 tests passing** (`cargo test --workspace`), clippy clean with
 `-D warnings`, fmt checked — in CI on Linux/macOS/Windows. Per crate:
 suite-policy 4 (policy parsing, audit chain + tamper detection),
-mcp-lock 11 (canonical hashing, lock→verify→mutated-description blocked,
-field-level diff), pii-shield 12 (placeholder stability, restore
+mcp-lock 25 (canonical hashing, lock→verify→mutated-description blocked,
+field-level diff, preset mutation matrix), pii-shield 12 (placeholder stability, restore
 round-trip, Luhn + IBAN mod-97 gates, patterns file),
 env-ghost 12 (injection into child only, exit-code propagation,
 check-without-printing, audit log), slop-guard 12 (typosquats blocked
@@ -569,3 +601,12 @@ MIT — see [LICENSE](LICENSE).
 
 </div>
 
+
+## Doctor, completions, transitive audit
+
+```sh
+agent-suite doctor .                 # health check (binaries, policy, lock, audit, keychain)
+env-ghost completions zsh            # shell completions (bash/zsh/fish/...)
+env-ghost direnv --envrc             # .envrc snippet; secrets from keychain, no .env
+slop-guard check . --offline --transitive   # full Cargo.lock graph audit
+```

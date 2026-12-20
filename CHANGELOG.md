@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added (batch A)
+- `agent-suite doctor [PATH]`: health check table — suite binaries
+  on PATH with versions, policy.toml validity, mcp.lock status
+  (incl. prompts/resources pinned), hash-chained audit verification,
+  OS keychain reachability. Exit 1 on failures; missing binaries /
+  unreachable keychain are warnings.
+- env-ghost: `completions <bash|zsh|fish|...>` (clap_complete) and
+  direnv integration — `env-ghost direnv [NAME...]` prints
+  shell-escaped `export` lines (the one explicit stdout-values
+  command), `env-ghost direnv --envrc` prints the .envrc snippet.
+- slop-guard: `check --transitive` audits the full resolved
+  Cargo.lock graph (direct + transitive, BFS depth + chain) with
+  offline typosquat heuristics; non-registry sources warn, missing
+  checksums warn, publish-age reported unverified offline (lockfile
+  has no dates) instead of silently passing.
+
 - slop-guard pre-commit hook reworked: was `language: system`
   (binary had to be on PATH) with a stale rev note; now
   `language: script` via `scripts/pre-commit-slop-guard.sh`, which
@@ -17,6 +33,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   blocked, clean fixture passes.
 
 ### Added
+- mcp-lock policy presets: `--preset strict|balanced|relaxed` on
+  `lock`/`verify`/`proxy`/`init` plus `[mcp_lock] preset` in
+  `policy.toml` (resolution: CLI > policy > lockfile > strict).
+  Strict blocks any surface change incl. description-only edits;
+  balanced blocks structural changes (added/removed, schema,
+  prompt arguments, resource URI/MIME) and warns on
+  description-only edits; relaxed warns on everything except
+  removed/renamed tools, which still block. The preset is stored
+  in `mcp.lock` under the overall hash (downgrading it in the file
+  is tamper-detected), alongside per-entry structural hashes used
+  to classify description-only changes; old lockfiles keep
+  verifying (strict default, changes treated as structural).
+  Preset mutation-matrix unit tests + CLI tests.
+- pii-shield: Gemini + Ollama provider formats — auto-detected by
+  path/body, structured field redaction with stable placeholders
+  (`contents[].parts[].text` / `systemInstruction`, Ollama
+  `messages[].content` / `prompt` / `system`), Gemini SSE
+  (`candidates[].content.parts[].text`) and Ollama NDJSON streaming
+  restore incl. split placeholders. Unknown shapes keep whole-body
+  redaction.
 - `agent-suite tui [PATH]` — new crate/binary: dark Codex-style
   2-pane TUI (ratatui + crossterm). Left: slop-guard findings
   (offline) + `mcp.lock` pinned-surface status with red/green diff
