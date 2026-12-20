@@ -1,0 +1,30 @@
+# agent-security-suite unified policy — copy to policy.toml and pass
+# `--policy policy.toml` to any tool. CLI flags always override policy.
+# Unknown sections/keys are rejected (typos fail loudly).
+
+[mcp_lock]
+# Block (exit 2) when a server's tool schemas drift from the lockfile.
+# Set false to warn-only during a rollout.
+block_schema_changes = true
+allow_added = false
+allow_removed = false
+
+[pii_shield]
+# Built-in categories to redact. Omit/empty = all
+# (SECRET, EMAIL, CARD, PHONE, IBAN).
+redact = ["SECRET", "EMAIL", "CARD", "PHONE", "IBAN"]
+# patterns_file = "patterns.txt"
+
+[slop_guard]
+# Block packages first published fewer than this many days ago.
+min_package_age_days = 30
+min_downloads = 100
+warn_only = false
+# offline = true
+# allowlist = "allowlist.txt"
+
+[audit]
+# Every tool appends hash-chained entries here (counts/names only,
+# never secret values or raw PII). Verify with:
+#   mcp-lock audit-verify --audit-log audit.jsonl
+log_path = "audit.jsonl"
