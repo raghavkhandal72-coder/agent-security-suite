@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -58,7 +59,6 @@ jobs:
             agent-security-suite-*.tar.gz
             agent-security-suite-*.zip
           if-no-files-found: error
-
 
   release:
     name: Publish GitHub Release
