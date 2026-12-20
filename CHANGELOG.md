@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- mcp-lock: `init --client claude|cursor|codex|vscode [--config PATH]
+  [--dry-run] [--lock PATH]` 1-command auto-setup — locates the client
+  config, backs it up (`<file>.bak-<timestamp>`), wraps every MCP
+  server with `mcp-lock proxy --`. Idempotent, preserves other fields,
+  prints a diff summary.
+- pii-shield: SSE streaming support — `text/event-stream` responses are
+  forwarded incrementally (chunked, flushed per event) with placeholders
+  restored live, including placeholders split across network chunks or
+  delta events (OpenAI `choices[].delta.content`, Anthropic `delta.text`).
 - slop-guard: Swift Package Manager support — `Package.swift` +
   `Package.resolved` (v1/v2/v3) parsing, Swift typosquat list,
   canonical-owner check for well-known packages (e.g. `apple/swift-nio`),

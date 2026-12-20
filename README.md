@@ -63,6 +63,10 @@ cargo install --git https://github.com/raghavkhandal72-coder/agent-security-suit
 slop-guard check .                                   # before installing anything it suggested
 env-ghost run --secret OPENAI_API_KEY -- npm start   # no .env on disk
 mcp-lock lock --output mcp.lock -- npx -y some-mcp-server
+
+# 1-command auto-setup: wrap every MCP server in your client config
+# with `mcp-lock proxy` (backs up the config first, idempotent)
+mcp-lock init --client cursor   # or claude | codex | vscode
 ```
 
 ## 👀 Real demo output
@@ -210,12 +214,19 @@ $ echo "EMP-12345 iban DE89 3704 0044 0532 0130 00 mail a@example.com" \
 pii-shield: redacted 3 value(s) (EMAIL=1, EMPLOYEE_ID=1, IBAN=1)
 ```
 
-**Limitations (v1, honestly):** bodies are buffered, so streaming (SSE)
-responses are not supported — use non-streaming completions. Only bodies
-are redacted; headers (including your Authorization key) pass through, as
-the upstream needs them. Pattern-based redaction catches common shapes,
-not every secret format or free-form sensitive text — treat it as a safety
-net, not a guarantee.
+**Streaming:** SSE (`text/event-stream`) responses — the default for
+Claude Code, Cursor, Codex and the OpenAI/Anthropic SDKs — are forwarded
+incrementally with placeholders restored live, including placeholders
+split across network chunks or delta events (`<EMA` + `IL_1>`). Only a
+trailing partial placeholder is ever held back; the body is never
+buffered whole.
+
+**Limitations (honestly):** request bodies are buffered (chunked
+request bodies are rejected). Only bodies are redacted; headers
+(including your Authorization key) pass through, as the upstream needs
+them. Pattern-based redaction catches common shapes, not every secret
+format or free-form sensitive text — treat it as a safety net, not a
+guarantee.
 
 ## env-ghost
 
@@ -455,7 +466,7 @@ and re-run `mcp-lock lock`. Explicit acceptance is the feature.
 ## Roadmap
 
 - [ ] `mcp-lock`: lock prompts/resources too, not just `tools/list`
-- [ ] `pii-shield`: streaming (SSE) response restoration
+- [x] `pii-shield`: streaming (SSE) response restoration
 - [ ] `slop-guard`: larger popular-package lists, more ecosystems (Ruby, Maven)
 - [ ] crates.io publishing for all four tools
 
