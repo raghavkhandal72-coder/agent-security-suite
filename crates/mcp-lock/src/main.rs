@@ -1,0 +1,305 @@
+//! `mcp-lock` — lockfile for MCP tool schemas (rug-pull blocker).
+//!
+//! ```text
+//! mcp-lock lock   --output mcp.lock -- npx -y some-mcp-server
+//! mcp-lock verify --lock mcp.lock   -- npx -y some-mcp-server
+//! mcp-lock proxy  --lock mcp.lock   -- npx -y some-mcp-server
+//! ```
+//!
+//! `proxy` mode is a transparent stdio proxy (it pairs naturally with
+//! mcp-keepalive) that verifies every `tools/list` response against the
+//! lockfile and blocks execution on mismatch. Logs go to stderr only;
+//! stdout is reserved for MCP protocol traffic.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdout, Command};
+
+use mcp_lock::{check_tools_response, extract_tools, Lockfile};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mcp-lock",
+    version,
+    about = "Lock MCP tool schemas; block silent rug-pulls"
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Fetch tools/list from the server and write a lockfile.
+    Lock {
+        /// Where to write the lockfile.
+        #[arg(long, default_value = "mcp.lock")]
+        output: PathBuf,
+        /// Read tools from a saved tools/list JSON payload instead of
+        /// spawning the server (offline / CI use).
+        #[arg(long)]
+        tools_file: Option<PathBuf>,
+        /// The MCP server command, after `--`.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        server: Vec<String>,
+    },
+    /// Re-fetch tools/list and fail if it differs from the lockfile.
+    Verify {
+        #[arg(long, default_value = "mcp.lock")]
+        lock: PathBuf,
+        #[arg(long)]
+        tools_file: Option<PathBuf>,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        server: Vec<String>,
+    },
+    /// Transparent stdio proxy that blocks tool-list rug-pulls live.
+    Proxy {
+        #[arg(long, default_value = "mcp.lock")]
+        lock: PathBuf,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        server: Vec<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    match args.command {
+        Cmd::Lock {
+            output,
+            tools_file,
+            server,
+        } => {
+            let tools = load_tools(tools_file.as_deref(), &server).await?;
+            let lock = Lockfile::from_tools(server, &tools)?;
+            std::fs::write(&output, lock.to_json()?)
+                .with_context(|| format!("failed to write {}", output.display()))?;
+            eprintln!(
+                "mcp-lock: locked {} tool(s) -> {} (overall {})",
+                lock.tools.len(),
+                output.display(),
+                &lock.overall_hash[..12]
+            );
+            Ok(())
+        }
+        Cmd::Verify {
+            lock,
+            tools_file,
+            server,
+        } => {
+            let lock = read_lockfile(&lock)?;
+            let tools = load_tools(tools_file.as_deref(), &server).await?;
+            let diff = lock.diff(&tools)?;
+            if diff.is_empty() {
+                eprintln!(
+                    "mcp-lock: OK — {} tool(s) match the lockfile",
+                    lock.tools.len()
+                );
+                Ok(())
+            } else {
+                eprintln!("mcp-lock: TOOL SCHEMA MISMATCH — possible rug-pull:\n{diff}");
+                eprintln!("If this change is legitimate, re-run `mcp-lock lock` to accept it.");
+                std::process::exit(2);
+            }
+        }
+        Cmd::Proxy { lock, server } => {
+            let lock = read_lockfile(&lock)?;
+            if server.is_empty() {
+                bail!("proxy mode needs a server command: mcp-lock proxy --lock mcp.lock -- <command...>");
+            }
+            run_proxy(lock, &server).await
+        }
+    }
+}
+
+fn read_lockfile(path: &PathBuf) -> Result<Lockfile> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read lockfile {}", path.display()))?;
+    Lockfile::from_json(&text)
+}
+
+async fn load_tools(tools_file: Option<&std::path::Path>, server: &[String]) -> Result<Vec<Value>> {
+    if let Some(path) = tools_file {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let payload: Value = serde_json::from_str(&text)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?;
+        return extract_tools(&payload);
+    }
+    if server.is_empty() {
+        bail!("no server command given (expected `-- <command...>` or --tools-file)");
+    }
+    fetch_tools(server).await
+}
+
+fn spawn_server(server: &[String]) -> Result<Child> {
+    let (program, args) = server.split_first().context("empty server command")?;
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to spawn MCP server: {}", server.join(" ")))
+}
+
+async fn send_line(child: &mut Child, message: &Value) -> Result<()> {
+    let stdin = child.stdin.as_mut().context("server stdin unavailable")?;
+    stdin.write_all(format!("{message}\n").as_bytes()).await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+/// Read lines until the JSON-RPC response with `id` arrives.
+async fn await_response(lines: &mut Lines<BufReader<ChildStdout>>, id: i64) -> Result<Value> {
+    let deadline = Duration::from_secs(15);
+    loop {
+        let line = tokio::time::timeout(deadline, lines.next_line())
+            .await
+            .context("timed out waiting for MCP server response")??
+            .context("MCP server closed stdout before responding")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: Value = serde_json::from_str(&line)
+            .with_context(|| format!("server emitted non-JSON on stdout: {line}"))?;
+        if message.get("method").is_none() && message.get("id") == Some(&json!(id)) {
+            if let Some(error) = message.get("error") {
+                bail!("MCP server returned an error: {error}");
+            }
+            return Ok(message);
+        }
+        // Notifications / server-initiated requests: ignore while fetching.
+    }
+}
+
+/// Spawn the server, run the MCP handshake, and fetch `tools/list`.
+async fn fetch_tools(server: &[String]) -> Result<Vec<Value>> {
+    let mut child = spawn_server(server)?;
+    let stdout = child.stdout.take().context("server stdout unavailable")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    send_line(
+        &mut child,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-lock", "version": env!("CARGO_PKG_VERSION")}
+            }
+        }),
+    )
+    .await?;
+    await_response(&mut lines, 1).await?;
+
+    send_line(
+        &mut child,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await?;
+    send_line(
+        &mut child,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    )
+    .await?;
+    let response = await_response(&mut lines, 2).await?;
+
+    let _ = child.kill().await;
+    extract_tools(&response)
+}
+
+/// Transparent proxy: client stdin → server stdin, server stdout →
+/// client stdout, verifying every tools/list response on the way back.
+/// On mismatch the response is replaced with a JSON-RPC error, the
+/// upstream is terminated, and the proxy exits non-zero.
+async fn run_proxy(lock: Lockfile, server: &[String]) -> Result<()> {
+    let mut child = spawn_server(server)?;
+    let mut server_stdin = child.stdin.take().context("server stdin unavailable")?;
+    let server_stdout = child.stdout.take().context("server stdout unavailable")?;
+
+    // Client → server pump.
+    let pump = tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if server_stdin
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if server_stdin.flush().await.is_err() {
+                break;
+            }
+        }
+        // Client disconnected: closing server stdin lets it exit.
+        drop(server_stdin);
+    });
+
+    let mut lines = BufReader::new(server_stdout).lines();
+    let mut client_stdout = tokio::io::stdout();
+    let mut blocked: Option<String> = None;
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // Verify tool-list responses; forward everything else verbatim.
+        if let Ok(message) = serde_json::from_str::<Value>(&line) {
+            if let Ok(Some(diff)) = check_tools_response(&lock, &message) {
+                if !diff.is_empty() {
+                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    let error = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32010,
+                            "message": format!(
+                                "mcp-lock: tool schema mismatch blocked (possible rug-pull):\n{diff}"
+                            )
+                        }
+                    });
+                    client_stdout
+                        .write_all(format!("{error}\n").as_bytes())
+                        .await?;
+                    client_stdout.flush().await?;
+                    blocked = Some(diff.to_string());
+                    break;
+                }
+            }
+        }
+        client_stdout
+            .write_all(format!("{line}\n").as_bytes())
+            .await?;
+        client_stdout.flush().await?;
+    }
+
+    pump.abort();
+    let _ = child.kill().await;
+
+    if let Some(diff) = blocked {
+        eprintln!("mcp-lock: BLOCKED tool-list rug-pull and terminated upstream:\n{diff}");
+        std::process::exit(2);
+    }
+    Ok(())
+}

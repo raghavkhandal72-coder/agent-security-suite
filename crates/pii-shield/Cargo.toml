@@ -1,0 +1,21 @@
+[package]
+name = "pii-shield"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Local LLM proxy that redacts PII and secrets before requests leave your machine"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

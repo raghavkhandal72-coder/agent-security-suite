@@ -1,0 +1,282 @@
+//! `pii-shield` — local proxy that redacts PII/secrets from LLM
+//! requests and restores them in responses.
+//!
+//! ```text
+//! pii-shield serve --listen 127.0.0.1:8787 --upstream https://api.openai.com
+//! # then point your client at http://127.0.0.1:8787/v1/...
+//!
+//! echo "mail a@example.com" | pii-shield filter --map-out map.json
+//! pii-shield restore --map map.json < response.txt
+//! ```
+//!
+//! v1 limitations (documented honestly): request/response bodies are
+//! buffered, so streaming (SSE) responses are not supported — use
+//! non-streaming completions. Only bodies are redacted; headers (e.g.
+//! your Authorization key) are forwarded untouched, as the upstream
+//! needs them. Chunked request bodies are rejected.
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use pii_shield::{restore, PlaceholderMap, Redactor};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pii-shield",
+    version,
+    about = "Redact PII and secrets before they reach a cloud LLM"
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Run the local HTTP proxy.
+    Serve {
+        /// Address to listen on (keep this on loopback).
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: String,
+        /// Upstream API base URL, e.g. https://api.openai.com
+        #[arg(long)]
+        upstream: String,
+        /// Extra redaction regex (repeatable).
+        #[arg(long = "custom-regex")]
+        custom_regex: Vec<String>,
+    },
+    /// Redact stdin to stdout (pipeline use).
+    Filter {
+        #[arg(long = "custom-regex")]
+        custom_regex: Vec<String>,
+        /// Also write the placeholder map JSON to this file.
+        #[arg(long)]
+        map_out: Option<PathBuf>,
+    },
+    /// Restore placeholders in stdin using a map written by `filter`.
+    Restore {
+        #[arg(long)]
+        map: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    match args.command {
+        Cmd::Filter {
+            custom_regex,
+            map_out,
+        } => {
+            let redactor = Redactor::new(&custom_regex)?;
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            let redacted = redactor.redact(&input);
+            print!("{}", redacted.text);
+            if let Some(path) = map_out {
+                std::fs::write(&path, serde_json::to_string_pretty(&redacted.map)?)
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+            }
+            Ok(())
+        }
+        Cmd::Restore { map } => {
+            let text = std::fs::read_to_string(&map)
+                .with_context(|| format!("failed to read {}", map.display()))?;
+            let map: PlaceholderMap =
+                serde_json::from_str(&text).context("map file is not a placeholder-map JSON")?;
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            print!("{}", restore(&input, &map));
+            Ok(())
+        }
+        Cmd::Serve {
+            listen,
+            upstream,
+            custom_regex,
+        } => {
+            serve(
+                &listen,
+                upstream.trim_end_matches('/').to_owned(),
+                &custom_regex,
+            )
+            .await
+        }
+    }
+}
+
+struct ProxyState {
+    redactor: Redactor,
+    upstream: String,
+    client: reqwest::Client,
+}
+
+async fn serve(listen: &str, upstream: String, custom_regex: &[String]) -> Result<()> {
+    let state = Arc::new(ProxyState {
+        redactor: Redactor::new(custom_regex)?,
+        upstream,
+        client: reqwest::Client::new(),
+    });
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("failed to listen on {listen}"))?;
+    eprintln!(
+        "pii-shield: listening on http://{listen} -> {} (bodies redacted, non-streaming)",
+        state.upstream
+    );
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(err) = handle_connection(socket, &state).await {
+                eprintln!("pii-shield: connection error: {err:#}");
+            }
+        });
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// Read one HTTP/1.1 request with a Content-Length body.
+async fn read_request(socket: &mut TcpStream) -> Result<Option<HttpRequest>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = socket.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None); // Client went away.
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 1024 * 1024 {
+            bail!("request headers too large");
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = header_text.lines();
+    let request_line = lines.next().context("empty request")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().context("missing method")?.to_owned();
+    let path = parts.next().context("missing path")?.to_owned();
+
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let (name, value) = (name.trim().to_owned(), value.trim().to_owned());
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().context("invalid content-length")?;
+            }
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                bail!("chunked request bodies are not supported in pii-shield v1");
+            }
+            headers.push((name, value));
+        }
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = socket.read(&mut chunk).await?;
+        if n == 0 {
+            bail!("connection closed mid-body");
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn handle_connection(mut socket: TcpStream, state: &ProxyState) -> Result<()> {
+    let Some(request) = read_request(&mut socket).await? else {
+        return Ok(());
+    };
+
+    // Redact the body (JSON or text). Headers pass through untouched —
+    // the upstream needs the real Authorization header.
+    let body_text = String::from_utf8_lossy(&request.body);
+    let redacted = state.redactor.redact(&body_text);
+    if !redacted.map.is_empty() {
+        eprintln!(
+            "pii-shield: {} {} — redacted {} value(s)",
+            request.method,
+            request.path,
+            redacted.map.len()
+        );
+    }
+
+    let url = format!("{}{}", state.upstream, request.path);
+    let method: reqwest::Method = request
+        .method
+        .parse()
+        .with_context(|| format!("invalid HTTP method {}", request.method))?;
+    let mut builder = state.client.request(method, &url);
+    for (name, value) in &request.headers {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "host" | "content-length" | "connection" | "accept-encoding"
+        ) {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+
+    let response = builder.body(redacted.text).send().await;
+    let (status, content_type, body) = match response {
+        Ok(resp) => {
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_owned();
+            let text = resp.text().await.unwrap_or_default();
+            (status.as_u16(), content_type, restore(&text, &redacted.map))
+        }
+        Err(err) => (
+            502,
+            "application/json".to_owned(),
+            serde_json::json!({"error": format!("pii-shield upstream error: {err}")}).to_string(),
+        ),
+    };
+
+    let reason = reqwest::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("Status");
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(body.as_bytes()).await?;
+    socket.flush().await?;
+    Ok(())
+}

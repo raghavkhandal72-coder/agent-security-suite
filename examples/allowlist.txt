@@ -1,0 +1,3 @@
+# Example only: pretend `reqeusts` is a legitimate internal package.
+# Format: one package per line, `name` or `ecosystem:name`, `#` comments.
+pypi:reqeusts
