@@ -9,6 +9,7 @@ homepage.workspace = true
 description = "Inject secrets from the OS keychain into a child process — no .env file on disk"
 
 [dependencies]
+suite-policy = { path = "../suite-policy" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

@@ -17,10 +17,17 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
 use env_ghost::{
-    append_audit, audit_log_path, check_secrets, delete_secret, fetch_secret, load_registry,
-    registry_path, save_registry, store_secret, validate_name, Backend,
+    audit_log_path, check_secrets, delete_secret, fetch_secret, load_registry, registry_path,
+    save_registry, store_secret, validate_name, Backend,
 };
+use suite_policy::{append_audit, Policy};
+
+/// Resolved audit path (--audit-log > policy [audit] > ENV_GHOST_AUDIT_LOG).
+static AUDIT_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,6 +36,13 @@ use env_ghost::{
     about = "Inject keychain secrets into a child process — no .env on disk"
 )]
 struct Args {
+    /// Unified policy.toml (only [audit] log_path applies here).
+    #[arg(long, global = true)]
+    policy: Option<PathBuf>,
+    /// Append hash-chained audit entries (secret names only) to this
+    /// JSONL file. Overrides policy and ENV_GHOST_AUDIT_LOG.
+    #[arg(long, global = true)]
+    audit_log: Option<PathBuf>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -72,6 +86,13 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let policy = Policy::load_opt(args.policy.as_deref())?;
+    let audit_path = args
+        .audit_log
+        .clone()
+        .or_else(|| policy.audit.log_path.clone())
+        .or_else(audit_log_path);
+    let _ = AUDIT_PATH.set(audit_path);
     match args.command {
         Cmd::Run {
             secrets,
@@ -86,8 +107,10 @@ fn main() -> Result<()> {
 }
 
 fn audit(action: &str, names: &[String]) {
-    if let Some(path) = audit_log_path() {
-        if let Err(err) = append_audit(&path, action, names) {
+    if let Some(Some(path)) = AUDIT_PATH.get() {
+        // Names only — secret values never enter the audit log.
+        let details = serde_json::json!({ "secrets": names });
+        if let Err(err) = append_audit(path, "env-ghost", action, details) {
             eprintln!("env-ghost: warning: audit log failed: {err:#}");
         }
     }
