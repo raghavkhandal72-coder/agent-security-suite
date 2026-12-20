@@ -113,3 +113,140 @@ fn policy_redact_categories_and_audit_counts_only() {
     assert!(!log.contains("jane@example.com"), "no raw PII in audit");
     assert!(!log.contains("sk-proj"), "no raw secret in audit");
 }
+
+#[test]
+fn serve_streams_sse_with_live_restore() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    // Mock upstream: SSE, placeholder split across delta events,
+    // with a delay so we can prove the client gets event 1 before
+    // the upstream has finished (streaming, not buffered).
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let upstream_thread = std::thread::spawn(move || {
+        let (mut sock, _) = upstream.accept().unwrap();
+        // Read request headers + body (content-length).
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        assert!(body.contains("<EMAIL_1>"), "upstream saw redacted: {body}");
+        assert!(!body.contains("jane@example.com"), "no raw PII upstream");
+
+        let ev = |content: &str| {
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}",
+                serde_json::to_string(content).unwrap()
+            )
+        };
+        let send = |sock: &mut std::net::TcpStream, data: &str| {
+            // Chunked transfer encoding, one chunk per event.
+            write!(sock, "{:x}\r\n{data}\r\n", data.len()).unwrap();
+            sock.flush().unwrap();
+        };
+        write!(
+            sock,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+        send(&mut sock, &format!("{}\n\n", ev("Hello ")));
+        std::thread::sleep(Duration::from_millis(600));
+        send(&mut sock, &format!("{}\n\n", ev("mail <EMA")));
+        send(&mut sock, &format!("{}\n\n", ev("IL_1> done")));
+        send(&mut sock, "data: [DONE]\n\n");
+        write!(sock, "0\r\n\r\n").unwrap();
+        sock.flush().unwrap();
+    });
+
+    // Free port for pii-shield.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = probe.local_addr().unwrap();
+    drop(probe);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pii-shield"))
+        .args([
+            "serve",
+            "--listen",
+            &listen.to_string(),
+            "--upstream",
+            &format!("http://{upstream_addr}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait for the proxy to accept.
+    let mut client = loop {
+        match std::net::TcpStream::connect(listen) {
+            Ok(s) => break s,
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    let payload = r#"{"model":"x","stream":true,"messages":[{"role":"user","content":"mail jane@example.com"}]}"#;
+    write!(
+        client,
+        "POST /v1/chat/completions HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .unwrap();
+    client.flush().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let start = Instant::now();
+    let mut received = String::new();
+    let mut first_event_at = None;
+    let mut buf = [0u8; 4096];
+    loop {
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                received.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if first_event_at.is_none() && received.contains("Hello") {
+                    first_event_at = Some(start.elapsed());
+                }
+            }
+            Err(e) => panic!("read failed: {e}; received so far: {received}"),
+        }
+    }
+    let total = start.elapsed();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    upstream_thread.join().unwrap();
+
+    // Streaming proof: "Hello" arrived well before the upstream's
+    // 600ms pause ended / the full body completed.
+    let first = first_event_at.expect("first event received");
+    assert!(
+        first < Duration::from_millis(450),
+        "first event at {first:?}, total {total:?} — not streaming?"
+    );
+    assert!(received.contains("text/event-stream"), "{received}");
+    assert!(
+        received.contains("jane@example.com"),
+        "restored: {received}"
+    );
+    assert!(
+        !received.contains("<EMAIL_1>"),
+        "no placeholder leaks: {received}"
+    );
+    assert!(
+        !received.contains("<EMA"),
+        "no split placeholder: {received}"
+    );
+    assert!(received.contains("[DONE]"), "{received}");
+}

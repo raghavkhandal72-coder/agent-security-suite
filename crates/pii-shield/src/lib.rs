@@ -323,6 +323,262 @@ pub fn is_valid_iban(candidate: &str) -> bool {
     remainder == 1
 }
 
+/// Longest suffix of `text` that is a *proper* prefix of some
+/// placeholder in `map` (e.g. `<EMA` for `<EMAIL_1>`), if any. Such a
+/// suffix must be held back during streaming: the rest of the
+/// placeholder may arrive in the next chunk.
+fn partial_placeholder_suffix<'a>(text: &'a str, map: &PlaceholderMap) -> &'a str {
+    let mut best = "";
+    for placeholder in map.keys() {
+        // Proper prefixes only: a complete placeholder can be emitted.
+        for end in 1..placeholder.len() {
+            let prefix = &placeholder[..end];
+            if prefix.len() > best.len() && text.ends_with(prefix) {
+                best = &text[text.len() - prefix.len()..];
+            }
+        }
+    }
+    best
+}
+
+/// Incremental placeholder restorer for streamed text.
+///
+/// Feed chunks as they arrive with [`StreamRestorer::push`]; each call
+/// returns the longest prefix that is safe to emit (placeholders
+/// restored), holding back only a tail that could be the start of a
+/// placeholder split across chunks. [`StreamRestorer::finish`]
+/// flushes whatever remains at end of stream. Nothing else is
+/// buffered, so output latency tracks the upstream.
+#[derive(Debug)]
+pub struct StreamRestorer {
+    map: PlaceholderMap,
+    held: String,
+}
+
+impl StreamRestorer {
+    pub fn new(map: PlaceholderMap) -> Self {
+        Self {
+            map,
+            held: String::new(),
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str) -> String {
+        self.held.push_str(chunk);
+        let hold = partial_placeholder_suffix(&self.held, &self.map).len();
+        let emit_len = self.held.len() - hold;
+        let emit: String = self.held.drain(..emit_len).collect();
+        restore(&emit, &self.map)
+    }
+
+    pub fn finish(&mut self) -> String {
+        let rest = std::mem::take(&mut self.held);
+        restore(&rest, &self.map)
+    }
+}
+
+/// Which JSON path a streamed text fragment was found at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FragmentKind {
+    /// OpenAI-style `choices[0].delta.content`.
+    OpenAiDelta,
+    /// Anthropic-style `delta.text`.
+    AnthropicDelta,
+}
+
+fn get_fragment(value: &serde_json::Value) -> Option<(FragmentKind, String)> {
+    if let Some(content) = value
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("delta"))
+        .and_then(|d| d.get("content"))
+        .and_then(|c| c.as_str())
+    {
+        return Some((FragmentKind::OpenAiDelta, content.to_owned()));
+    }
+    if let Some(text) = value
+        .get("delta")
+        .and_then(|d| d.get("text"))
+        .and_then(|t| t.as_str())
+    {
+        return Some((FragmentKind::AnthropicDelta, text.to_owned()));
+    }
+    None
+}
+
+fn set_fragment(value: &mut serde_json::Value, kind: FragmentKind, text: &str) {
+    let slot = match kind {
+        FragmentKind::OpenAiDelta => value
+            .get_mut("choices")
+            .and_then(|c| c.get_mut(0))
+            .and_then(|c| c.get_mut("delta"))
+            .and_then(|d| d.get_mut("content")),
+        FragmentKind::AnthropicDelta => value.get_mut("delta").and_then(|d| d.get_mut("text")),
+    };
+    if let Some(slot) = slot {
+        *slot = serde_json::Value::String(text.to_owned());
+    }
+}
+
+/// Incremental restorer for `text/event-stream` (SSE) responses, as
+/// emitted by OpenAI/Anthropic streaming APIs.
+///
+/// Events are forwarded as soon as they are complete — the whole body
+/// is never buffered. Two split cases are handled:
+///
+/// * a placeholder (or an SSE line/event) split across network
+///   chunks: incomplete events are held until their terminating
+///   blank line arrives;
+/// * a placeholder split across *events* (model token boundaries,
+///   e.g. one delta ends `<EMA` and the next starts `IL_1>`): the
+///   trailing partial fragment is held and merged into the next
+///   delta event, then restored, so clients only ever see whole
+///   placeholders replaced by original values.
+///
+/// Events whose JSON has no recognised text fragment, and non-JSON
+/// `data:` payloads, are restored as raw text. `[DONE]` and other
+/// control events pass through (after flushing any held fragment).
+#[derive(Debug)]
+pub struct SseRestorer {
+    map: PlaceholderMap,
+    /// Bytes of an SSE event not yet terminated by a blank line.
+    pending: String,
+    /// A delta event held because its fragment ends mid-placeholder:
+    /// (event name, latest JSON, accumulated fragment, kind).
+    held: Option<(Option<String>, serde_json::Value, String, FragmentKind)>,
+}
+
+impl SseRestorer {
+    pub fn new(map: PlaceholderMap) -> Self {
+        Self {
+            map,
+            pending: String::new(),
+            held: None,
+        }
+    }
+
+    /// Feed one network chunk; returns SSE text safe to send now.
+    pub fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+        while let Some(event) = self.next_event() {
+            out.push_str(&self.handle_event(&event));
+        }
+        out
+    }
+
+    /// Flush at end of stream: any held fragment and any
+    /// unterminated trailing event.
+    pub fn finish(&mut self) -> String {
+        let mut out = self.flush_held();
+        if !self.pending.trim().is_empty() {
+            let event = std::mem::take(&mut self.pending);
+            out.push_str(&self.handle_event(&event));
+            out.push_str(&self.flush_held());
+        }
+        out
+    }
+
+    /// Pop one complete SSE event (blank-line terminated), without
+    /// the terminator. Handles `\n\n` and `\r\n\r\n`.
+    fn next_event(&mut self) -> Option<String> {
+        let lf = self.pending.find("\n\n").map(|i| (i, i + 2));
+        let crlf = self.pending.find("\r\n\r\n").map(|i| (i, i + 4));
+        let (end, skip) = match (lf, crlf) {
+            (Some(a), Some(b)) => {
+                if a.0 <= b.0 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let event: String = self.pending.drain(..skip).collect();
+        Some(event[..end].to_owned())
+    }
+
+    fn render(event_name: &Option<String>, data: &str) -> String {
+        match event_name {
+            Some(name) => format!("event: {name}\ndata: {data}\n\n"),
+            None => format!("data: {data}\n\n"),
+        }
+    }
+
+    fn flush_held(&mut self) -> String {
+        match self.held.take() {
+            Some((name, mut json, fragment, kind)) => {
+                let restored = restore(&fragment, &self.map);
+                set_fragment(&mut json, kind, &restored);
+                Self::render(&name, &json.to_string())
+            }
+            None => String::new(),
+        }
+    }
+
+    fn handle_event(&mut self, event: &str) -> String {
+        let mut event_name = None;
+        let mut data_lines: Vec<&str> = Vec::new();
+        let mut other_lines: Vec<&str> = Vec::new();
+        for line in event.lines() {
+            if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+            } else if let Some(rest) = line.strip_prefix("event:") {
+                event_name = Some(rest.trim().to_owned());
+            } else if !line.trim().is_empty() {
+                other_lines.push(line);
+            }
+        }
+        if data_lines.is_empty() {
+            // Comment / keep-alive / id-only event: pass through.
+            let mut out = self.flush_held();
+            out.push_str(event);
+            out.push_str("\n\n");
+            return out;
+        }
+        let data = data_lines.join("\n");
+        if data.trim() == "[DONE]" {
+            let mut out = self.flush_held();
+            out.push_str(&Self::render(&event_name, "[DONE]"));
+            return out;
+        }
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&data) else {
+            let mut out = self.flush_held();
+            out.push_str(&Self::render(&event_name, &restore(&data, &self.map)));
+            return out;
+        };
+        let Some((kind, fragment)) = get_fragment(&json) else {
+            // JSON without a text delta (usage, message_start, …):
+            // restore any placeholders in the raw payload.
+            let mut out = self.flush_held();
+            out.push_str(&Self::render(&event_name, &restore(&data, &self.map)));
+            return out;
+        };
+        // Merge with a fragment held from previous delta(s).
+        let combined = match self.held.take() {
+            Some((_, _, held_fragment, _)) => format!("{held_fragment}{fragment}"),
+            None => fragment,
+        };
+        if !partial_placeholder_suffix(&combined, &self.map).is_empty() {
+            // Ends mid-placeholder: hold until the next delta
+            // completes it (or finish() flushes).
+            self.held = Some((event_name, json, combined, kind));
+            return String::new();
+        }
+        let restored = restore(&combined, &self.map);
+        set_fragment(&mut json, kind, &restored);
+        let mut out = String::new();
+        for line in other_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(&Self::render(&event_name, &json.to_string()));
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +688,114 @@ mod tests {
         let out = redactor().redact("the quick brown fox jumps over 42 lazy dogs");
         assert_eq!(out.text, "the quick brown fox jumps over 42 lazy dogs");
         assert!(out.map.is_empty());
+    }
+    fn sample_map() -> PlaceholderMap {
+        BTreeMap::from([
+            ("<EMAIL_1>".to_owned(), "jane@example.com".to_owned()),
+            ("<SECRET_1>".to_owned(), "sk-live-123".to_owned()),
+            ("<SECRET_10>".to_owned(), "sk-live-999".to_owned()),
+        ])
+    }
+
+    #[test]
+    fn stream_restorer_every_split_position() {
+        let full = "mail <EMAIL_1> key <SECRET_10> and <SECRET_1> done <not-a-placeholder>";
+        let expected = restore(full, &sample_map());
+        for split in 0..=full.len() {
+            if !full.is_char_boundary(split) {
+                continue;
+            }
+            let mut r = StreamRestorer::new(sample_map());
+            let mut out = r.push(&full[..split]);
+            out.push_str(&r.push(&full[split..]));
+            out.push_str(&r.finish());
+            assert_eq!(out, expected, "split at {split}");
+        }
+        // Byte-at-a-time too.
+        let mut r = StreamRestorer::new(sample_map());
+        let mut out = String::new();
+        for ch in full.chars() {
+            out.push_str(&r.push(&ch.to_string()));
+        }
+        out.push_str(&r.finish());
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn stream_restorer_emits_before_placeholder_completes() {
+        let mut r = StreamRestorer::new(sample_map());
+        // Safe prefix is emitted immediately; only `<EMA` is held.
+        assert_eq!(r.push("hello <EMA"), "hello ");
+        assert_eq!(r.push("IL_1>!"), "jane@example.com!");
+        assert_eq!(r.finish(), "");
+        // A `<` that cannot start a placeholder is not held forever.
+        let mut r = StreamRestorer::new(sample_map());
+        assert_eq!(r.push("a < b"), "a < b");
+    }
+
+    fn sse_delta(content: &str) -> String {
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}",
+            serde_json::to_string(content).unwrap()
+        )
+    }
+
+    #[test]
+    fn sse_restorer_split_across_events_and_chunks() {
+        let stream = format!(
+            "{}\n\n{}\n\n{}\n\ndata: [DONE]\n\n",
+            sse_delta("mail <EMA"),
+            sse_delta("IL_1> key <SECRET_1>"),
+            sse_delta(" bye")
+        );
+        // Every chunk split position must give the same restored SSE.
+        let mut reference = None;
+        for split in 0..=stream.len() {
+            let mut r = SseRestorer::new(sample_map());
+            let mut out = r.push(&stream[..split]);
+            out.push_str(&r.push(&stream[split..]));
+            out.push_str(&r.finish());
+            assert!(out.contains("jane@example.com"), "split {split}: {out}");
+            assert!(out.contains("sk-live-123"), "split {split}: {out}");
+            assert!(!out.contains("<EMAIL_1>"), "split {split}: {out}");
+            assert!(out.contains("[DONE]"), "split {split}: {out}");
+            match &reference {
+                None => reference = Some(out),
+                Some(expected) => assert_eq!(&out, expected, "split {split}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sse_restorer_anthropic_and_passthrough() {
+        let stream = "event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
+                      event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"hi <SEC\"}}\n\n\
+                      event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"RET_1>\"}}\n\n\
+                      : keep-alive\n\n\
+                      event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let mut r = SseRestorer::new(sample_map());
+        let out = r.push(stream) + &r.finish();
+        assert!(out.contains("message_start"), "{out}");
+        assert!(out.contains("hi sk-live-123"), "{out}");
+        assert!(out.contains("keep-alive"), "{out}");
+        assert!(out.contains("message_stop"), "{out}");
+        assert!(!out.contains("<SECRET_1>"), "{out}");
+    }
+
+    #[test]
+    fn sse_restorer_holds_only_partial_event() {
+        let mut r = SseRestorer::new(sample_map());
+        // Complete event is emitted immediately, before more arrives.
+        let out = r.push(&format!("{}\n\n", sse_delta("hello ")));
+        assert!(out.contains("hello "), "{out}");
+        // Partial event (no blank line yet) emits nothing.
+        assert_eq!(
+            r.push("data: {\"choices\":[{\"delta\":{\"content\":\"<EMA"),
+            ""
+        );
+        let out = r.push("\"}}]}\n\n");
+        assert_eq!(out, ""); // fragment ends mid-placeholder: held
+        let out = r.push(&format!("{}\n\n", sse_delta("IL_1>")));
+        assert!(out.contains("jane@example.com"), "{out}");
     }
 }

@@ -9,9 +9,10 @@
 //! pii-shield restore --map map.json < response.txt
 //! ```
 //!
-//! v1 limitations (documented honestly): request/response bodies are
-//! buffered, so streaming (SSE) responses are not supported — use
-//! non-streaming completions. Only bodies are redacted; headers (e.g.
+//! Streaming (SSE) responses are forwarded incrementally with
+//! placeholders restored live, including placeholders split across
+//! chunks or delta events. Request bodies are buffered. Only bodies
+//! are redacted; headers (e.g.
 //! your Authorization key) are forwarded untouched, as the upstream
 //! needs them. Chunked request bodies are rejected.
 
@@ -24,7 +25,7 @@ use clap::{Parser, Subcommand};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use pii_shield::{restore, PlaceholderMap, Redactor};
+use pii_shield::{restore, PlaceholderMap, Redactor, SseRestorer};
 use suite_policy::{append_audit_opt, counts_json, resolve_audit_path, Policy};
 
 #[derive(Debug, Parser)]
@@ -196,7 +197,7 @@ async fn serve(
         .await
         .with_context(|| format!("failed to listen on {listen}"))?;
     eprintln!(
-        "pii-shield: listening on http://{listen} -> {} (bodies redacted, non-streaming)",
+        "pii-shield: listening on http://{listen} -> {} (bodies redacted, SSE streaming restored live)",
         state.upstream
     );
     loop {
@@ -318,6 +319,48 @@ async fn handle_connection(mut socket: TcpStream, state: &ProxyState) -> Result<
     }
 
     let response = builder.body(redacted.text).send().await;
+    // SSE: stream through incrementally, restoring placeholders live.
+    if let Ok(resp) = &response {
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+        if is_sse {
+            let mut resp = response.expect("checked Ok");
+            let status = resp.status().as_u16();
+            let reason = reqwest::StatusCode::from_u16(status)
+                .ok()
+                .and_then(|s| s.canonical_reason())
+                .unwrap_or("Status");
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nx-accel-buffering: no\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+            );
+            socket.write_all(head.as_bytes()).await?;
+            socket.flush().await?;
+            let mut restorer = SseRestorer::new(redacted.map.clone());
+            // Hold back a trailing incomplete UTF-8 sequence so a
+            // multi-byte char split across chunks is not mangled.
+            let mut utf8_tail: Vec<u8> = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                utf8_tail.extend_from_slice(&chunk);
+                let valid = match std::str::from_utf8(&utf8_tail) {
+                    Ok(_) => utf8_tail.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                let text: Vec<u8> = utf8_tail.drain(..valid).collect();
+                let out = restorer.push(&String::from_utf8_lossy(&text));
+                write_chunk(&mut socket, &out).await?;
+            }
+            let tail = String::from_utf8_lossy(&utf8_tail).into_owned();
+            let mut out = restorer.push(&tail);
+            out.push_str(&restorer.finish());
+            write_chunk(&mut socket, &out).await?;
+            socket.write_all(b"0\r\n\r\n").await?;
+            socket.flush().await?;
+            return Ok(());
+        }
+    }
     let (status, content_type, body) = match response {
         Ok(resp) => {
             let status = resp.status();
@@ -347,6 +390,21 @@ async fn handle_connection(mut socket: TcpStream, state: &ProxyState) -> Result<
     );
     socket.write_all(head.as_bytes()).await?;
     socket.write_all(body.as_bytes()).await?;
+    socket.flush().await?;
+    Ok(())
+}
+
+/// Write one HTTP chunked-encoding chunk and flush immediately, so
+/// SSE events reach the client as they arrive.
+async fn write_chunk(socket: &mut TcpStream, data: &str) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    socket
+        .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+        .await?;
+    socket.write_all(data.as_bytes()).await?;
+    socket.write_all(b"\r\n").await?;
     socket.flush().await?;
     Ok(())
 }
