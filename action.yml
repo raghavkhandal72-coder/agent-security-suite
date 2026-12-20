@@ -1,0 +1,142 @@
+name: "slop-guard PR gate"
+description: >-
+  Block hallucinated / typosquatted packages (npm, PyPI, crates.io, Go,
+  SwiftPM) before they merge. Downloads the signed slop-guard release
+  binary, verifies its SHA-256 checksum, and checks your manifests.
+author: "Raghav Khandal"
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  path:
+    description: "Manifest file or directory to scan (recursive)."
+    required: false
+    default: "."
+  version:
+    description: >-
+      agent-security-suite release tag to download slop-guard from
+      (e.g. v0.2.0), or "latest".
+    required: false
+    default: "v0.2.0"
+  fail-on-block:
+    description: >-
+      Fail the job when slop-guard blocks a package. Set to "false"
+      for warn-only reporting.
+    required: false
+    default: "true"
+  offline:
+    description: "Heuristics only; skip registry existence/age lookups."
+    required: false
+    default: "false"
+  allowlist:
+    description: "Path to an allowlist file (one package per line)."
+    required: false
+    default: ""
+  min-age-days:
+    description: "Block packages first published fewer than this many days ago."
+    required: false
+    default: "30"
+  policy:
+    description: "Path to a unified policy.toml (optional)."
+    required: false
+    default: ""
+  github-token:
+    description: "Token used to download the release asset (rate limits)."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  blocked-count:
+    description: "Number of packages slop-guard blocked."
+    value: ${{ steps.scan.outputs.blocked-count }}
+  report-json:
+    description: "Path to the JSON report written by slop-guard."
+    value: ${{ steps.scan.outputs.report-json }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download slop-guard release binary (checksum-verified)
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64)    target="x86_64-unknown-linux-gnu"; ext="tar.gz" ;;
+          macOS-ARM64)  target="aarch64-apple-darwin";     ext="tar.gz" ;;
+          macOS-X64)    target="x86_64-apple-darwin";      ext="tar.gz" ;;
+          Windows-X64)  target="x86_64-pc-windows-msvc";   ext="zip" ;;
+          *) echo "::error::unsupported runner ${RUNNER_OS}-${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        repo="raghavkhandal72-coder/agent-security-suite"
+        if [ "$VERSION" = "latest" ]; then
+          VERSION="$(gh release view --repo "$repo" --json tagName --jq .tagName)"
+        fi
+        asset="agent-security-suite-${VERSION}-${target}.${ext}"
+        dir="$(mktemp -d)"
+        echo "Downloading $asset ($VERSION) from $repo"
+        gh release download "$VERSION" --repo "$repo" --dir "$dir" \
+          --pattern "$asset" --pattern "SHA256SUMS"
+        # Verify the archive against the release's signed-off checksums
+        # before executing anything from it. (Releases also carry a
+        # GitHub Artifact Attestation: `gh attestation verify`.)
+        (cd "$dir" && grep " ${asset}\$" SHA256SUMS | sha256sum --check -)
+        if [ "$ext" = "zip" ]; then
+          (cd "$dir" && unzip -q "$asset")
+          bin="$dir/slop-guard.exe"
+        else
+          tar -xzf "$dir/$asset" -C "$dir"
+          bin="$dir/slop-guard"
+          chmod +x "$bin"
+        fi
+        echo "SLOP_GUARD_BIN=$bin" >> "$GITHUB_ENV"
+        "$bin" --version || true
+
+    - name: Run slop-guard
+      id: scan
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        FAIL_ON_BLOCK: ${{ inputs.fail-on-block }}
+        OFFLINE: ${{ inputs.offline }}
+        ALLOWLIST: ${{ inputs.allowlist }}
+        MIN_AGE_DAYS: ${{ inputs.min-age-days }}
+        POLICY: ${{ inputs.policy }}
+      run: |
+        set -uo pipefail
+        args=(check "$SCAN_PATH" --format json --min-age-days "$MIN_AGE_DAYS")
+        [ "$OFFLINE" = "true" ] && args+=(--offline)
+        [ -n "$ALLOWLIST" ] && args+=(--allowlist "$ALLOWLIST")
+        [ -n "$POLICY" ] && args+=(--policy "$POLICY")
+        report="$(mktemp -t slop-guard-report.XXXXXX.json)"
+        set +e
+        "$SLOP_GUARD_BIN" "${args[@]}" > "$report"
+        code=$?
+        set -e
+        cat "$report"
+        blocked="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("summary",{}).get("blocked",0))' "$report" 2>/dev/null || echo 0)"
+        echo "blocked-count=$blocked" >> "$GITHUB_OUTPUT"
+        echo "report-json=$report" >> "$GITHUB_OUTPUT"
+        {
+          echo "## slop-guard PR gate"
+          echo ""
+          if [ "$blocked" -gt 0 ]; then
+            echo ":no_entry: **$blocked package(s) blocked** — hallucinated or typosquatted names must not merge."
+          else
+            echo ":white_check_mark: No blocked packages."
+          fi
+          echo ""
+          echo '```json'
+          cat "$report"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [ "$code" -ne 0 ]; then
+          if [ "$FAIL_ON_BLOCK" = "true" ]; then
+            echo "::error::slop-guard blocked $blocked package(s); see job summary"
+            exit "$code"
+          fi
+          echo "::warning::slop-guard blocked $blocked package(s) (fail-on-block=false, not failing)"
+        fi

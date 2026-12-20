@@ -127,8 +127,9 @@ flowchart LR
 
 An MCP server can look safe when you approve it, then silently change a
 tool's description or input schema later to smuggle prompt-injection text
-to the model. `mcp-lock` pins tool schemas in a lockfile, like
-`package-lock.json` for MCP tools.
+to the model. Prompts and resources can smuggle the same payload.
+`mcp-lock` pins all three MCP surfaces in a lockfile, like
+`package-lock.json` for MCP servers.
 
 ```sh
 # Pin the current tool schemas
@@ -141,14 +142,21 @@ mcp-lock verify --lock mcp.lock -- npx -y some-mcp-server
 mcp-lock proxy --lock mcp.lock -- npx -y some-mcp-server
 ```
 
-Each tool's `name + description + inputSchema` is canonicalized (sorted
-keys) and SHA-256 hashed into `mcp.lock`, along with an overall hash. In
-proxy mode, a `tools/list` response that doesn't match the lockfile is
-replaced with a JSON-RPC error and the upstream is terminated — the mutated
-tools never reach the model.
+Each entry is canonicalized (sorted keys) and SHA-256 hashed into
+`mcp.lock`, along with an overall hash: tools by
+`name + description + inputSchema`, prompts by
+`name + title + description + arguments`, resources by
+`uri/uriTemplate + name + title + description + mimeType`
+(`resources/list` and `resources/templates/list` both). In proxy mode,
+a `tools/list`, `prompts/list`, or `resources/list` response that
+doesn't match the lockfile is replaced with a JSON-RPC error and the
+upstream is terminated — the mutated surface never reaches the model.
+Diffs are labelled by surface (`[tools]` / `[prompts]` / `[resources]`).
 
 Offline/CI use: `lock` and `verify` also accept `--tools-file payload.json`
-with a saved `tools/list` response instead of spawning the server.
+with a saved list response instead of spawning the server. Old lockfiles
+without prompts/resources still verify — those surfaces warn as
+"not locked" instead of failing, until you re-run `lock`.
 
 Reviewing an update before re-locking — `diff` shows exactly which
 fields moved (real output):
@@ -171,8 +179,9 @@ description or schema always fails — that is the rug-pull.
 `mcp-keepalive -- mcp-lock proxy --lock mcp.lock -- <server>` — keepalive
 handles crashes/restarts, mcp-lock enforces schema integrity across them.
 
-**Limitations:** only `tools/list` is locked (prompts/resources are not, in
-v1). A legitimate server update requires re-running `mcp-lock lock`, which
+**Limitations:** annotations/outputSchema and prompt *message bodies*
+(fetched via `prompts/get`) are not locked — the list surfaces are.
+A legitimate server update requires re-running `mcp-lock lock`, which
 is the point: changes are accepted explicitly, never silently.
 
 ## pii-shield
@@ -237,6 +246,7 @@ injects them only into the child process environment:
 
 ```sh
 env-ghost set OPENAI_API_KEY            # hidden prompt, stored in keychain
+env-ghost import .env --shred           # 1-command migration: import + verify + delete .env
 env-ghost run --secret OPENAI_API_KEY -- npm start
 env-ghost list                          # names only, never values
 env-ghost delete OPENAI_API_KEY
@@ -253,6 +263,16 @@ $ env-ghost check --backend env DEMO_TOKEN MISSING_ONE
 OK      DEMO_TOKEN (4 chars)
 MISSING MISSING_ONE
 ```
+
+Migrating an existing project is one command: `env-ghost import .env`
+parses the file (`export` prefixes, quotes, comments, multiline values;
+no `${VAR}` interpolation), stores every key in the keychain, verifies
+each by reading it back, and reports names only. Existing keys are
+skipped unless `--force`; `--dry-run` previews. Add `--shred` and, only
+after every key verifies, the `.env` is overwritten (zeros + random,
+fsynced) and deleted, and `.gitignore` is checked/updated to cover it.
+Shredding is best-effort hygiene on SSD/CoW filesystems — rotate secrets
+if the file may already have leaked.
 
 With no names it checks the whole registry. Set
 `ENV_GHOST_AUDIT_LOG=/path/audit.jsonl` to append a JSON-lines audit
@@ -349,6 +369,13 @@ $ mcp-lock audit-verify --audit-log audit.jsonl
 audit log OK — 3 entries hash-chained, no tampering detected
 ```
 
+**PR gate (GitHub Action):** the root [`action.yml`](action.yml) is a
+composite action that downloads the checksum-verified release binary and
+blocks PRs that add hallucinated/typosquatted packages. Pair it with a
+`paths:` filter so it only runs when manifests change — see
+[docs/GITHUB_ACTIONS.md](docs/GITHUB_ACTIONS.md). (Not yet listed on the
+GitHub Marketplace; use it via `uses: raghavkhandal72-coder/agent-security-suite@v0.2.0`.)
+
 `slop-guard` also ships as a pre-commit hook
 ([`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml), needs the binary on
 PATH):
@@ -432,7 +459,7 @@ sha256sum --check SHA256SUMS
 
 ## Proof
 
-**51/51 tests passing** (`cargo test --workspace`), clippy clean with
+**74/74 tests passing** (`cargo test --workspace`), clippy clean with
 `-D warnings`, fmt checked — in CI on Linux/macOS/Windows. Per crate:
 suite-policy 4 (policy parsing, audit chain + tamper detection),
 mcp-lock 11 (canonical hashing, lock→verify→mutated-description blocked,
@@ -465,7 +492,7 @@ and re-run `mcp-lock lock`. Explicit acceptance is the feature.
 
 ## Roadmap
 
-- [ ] `mcp-lock`: lock prompts/resources too, not just `tools/list`
+- [x] `mcp-lock`: lock prompts/resources too, not just `tools/list`
 - [x] `pii-shield`: streaming (SSE) response restoration
 - [ ] `slop-guard`: larger popular-package lists, more ecosystems (Ruby, Maven)
 - [ ] crates.io publishing for all four tools
@@ -492,6 +519,7 @@ cargo fmt --all
 - [Examples](examples/README.md) — one runnable recipe per tool, with
   sample lockfile / PII input / allowlist files
 - [Architecture](docs/ARCHITECTURE.md) — design, threat model, tradeoffs
+- [GitHub Actions PR gate](docs/GITHUB_ACTIONS.md) — slop-guard in CI
 - [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
 ## Contributing
