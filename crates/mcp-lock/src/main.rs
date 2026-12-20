@@ -7,9 +7,10 @@
 //! ```
 //!
 //! `proxy` mode is a transparent stdio proxy (it pairs naturally with
-//! mcp-keepalive) that verifies every `tools/list` response against the
-//! lockfile and blocks execution on mismatch. Logs go to stderr only;
-//! stdout is reserved for MCP protocol traffic.
+//! mcp-keepalive) that verifies every `tools/list`, `prompts/list`,
+//! and `resources/list` response against the lockfile and blocks
+//! execution on mismatch. Logs go to stderr only; stdout is reserved
+//! for MCP protocol traffic.
 
 mod init;
 
@@ -23,14 +24,16 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
-use mcp_lock::{check_tools_response, detailed_diff, extract_tools, Lockfile};
+use mcp_lock::{
+    check_surface_response, detailed_diff, extract_surface, extract_tools, Lockfile, Surface,
+};
 use suite_policy::{append_audit_opt, resolve_audit_path, verify_chain, Policy};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "mcp-lock",
     version,
-    about = "Lock MCP tool schemas; block silent rug-pulls"
+    about = "Lock MCP tools/prompts/resources; block silent rug-pulls"
 )]
 struct Args {
     #[command(subcommand)]
@@ -39,7 +42,8 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Fetch tools/list from the server and write a lockfile.
+    /// Fetch tools/list + prompts/list + resources/list from the
+    /// server and write a lockfile pinning all three surfaces.
     Lock {
         /// Where to write the lockfile.
         #[arg(long, default_value = "mcp.lock")]
@@ -56,7 +60,7 @@ enum Cmd {
         )]
         server: Vec<String>,
     },
-    /// Re-fetch tools/list and fail if it differs from the lockfile.
+    /// Re-fetch all surfaces and fail if any differs from the lockfile.
     Verify {
         #[arg(long, default_value = "mcp.lock")]
         lock: PathBuf,
@@ -141,13 +145,15 @@ async fn main() -> Result<()> {
             tools_file,
             server,
         } => {
-            let tools = load_tools(tools_file.as_deref(), &server).await?;
-            let lock = Lockfile::from_tools(server, &tools)?;
+            let (surface, lock_pr) = load_surface(tools_file.as_deref(), &server).await?;
+            let lock = Lockfile::from_surface(server, &surface, lock_pr)?;
             std::fs::write(&output, lock.to_json()?)
                 .with_context(|| format!("failed to write {}", output.display()))?;
             eprintln!(
-                "mcp-lock: locked {} tool(s) -> {} (overall {})",
+                "mcp-lock: locked {} tool(s), {} prompt(s), {} resource(s) -> {} (overall {})",
                 lock.tools.len(),
+                lock.prompts.as_ref().map_or(0, |m| m.len()),
+                lock.resources.as_ref().map_or(0, |m| m.len()),
                 output.display(),
                 &lock.overall_hash[..12]
             );
@@ -168,18 +174,29 @@ async fn main() -> Result<()> {
             let allow_removed = allow_removed || policy.mcp_lock.allow_removed.unwrap_or(false);
             let block = policy.mcp_lock.block_schema_changes.unwrap_or(true);
             let lock = read_lockfile(&lock)?;
-            let tools = load_tools(tools_file.as_deref(), &server).await?;
-            let diff = lock.diff(&tools)?.tolerating(allow_added, allow_removed);
+            let (surface, _) = load_surface(tools_file.as_deref(), &server).await?;
+            let diff = lock
+                .diff_surface(&surface)?
+                .tolerating(allow_added, allow_removed);
+            for warning in &diff.warnings {
+                eprintln!("mcp-lock: warning: {warning}");
+            }
             if diff.is_empty() {
                 append_audit_opt(
                     audit_path.as_deref(),
                     "mcp-lock",
                     "verify_ok",
-                    json!({"tools": lock.tools.len()}),
+                    json!({
+                        "tools": lock.tools.len(),
+                        "prompts": lock.prompts.as_ref().map_or(0, |m| m.len()),
+                        "resources": lock.resources.as_ref().map_or(0, |m| m.len()),
+                    }),
                 )?;
                 eprintln!(
-                    "mcp-lock: OK — {} tool(s) match the lockfile",
-                    lock.tools.len()
+                    "mcp-lock: OK — {} tool(s), {} prompt(s), {} resource(s) match the lockfile",
+                    lock.tools.len(),
+                    lock.prompts.as_ref().map_or(0, |m| m.len()),
+                    lock.resources.as_ref().map_or(0, |m| m.len())
                 );
                 Ok(())
             } else {
@@ -192,12 +209,12 @@ async fn main() -> Result<()> {
                         "verify_warned"
                     },
                     json!({
-                        "added": diff.added,
-                        "removed": diff.removed,
-                        "changed": diff.changed,
+                        "tools": {"added": diff.tools.added, "removed": diff.tools.removed, "changed": diff.tools.changed},
+                        "prompts": {"added": diff.prompts.added, "removed": diff.prompts.removed, "changed": diff.prompts.changed},
+                        "resources": {"added": diff.resources.added, "removed": diff.resources.removed, "changed": diff.resources.changed},
                     }),
                 )?;
-                eprintln!("mcp-lock: TOOL SCHEMA MISMATCH — possible rug-pull:\n{diff}");
+                eprintln!("mcp-lock: MCP SURFACE MISMATCH — possible rug-pull:\n{diff}");
                 eprintln!("Review it with `mcp-lock diff --old <before.json> --new <after.json>`; if legitimate, re-run `mcp-lock lock` to accept it.");
                 if block {
                     std::process::exit(2);
@@ -298,6 +315,26 @@ fn read_lockfile(path: &PathBuf) -> Result<Lockfile> {
     Lockfile::from_json(&text)
 }
 
+/// Load all surfaces from a saved payload or a live server. The bool
+/// says whether prompts/resources should be locked (live server, or a
+/// payload that actually contains them).
+async fn load_surface(
+    tools_file: Option<&std::path::Path>,
+    server: &[String],
+) -> Result<(Surface, bool)> {
+    if let Some(path) = tools_file {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let payload: Value = serde_json::from_str(&text)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?;
+        return extract_surface(&payload);
+    }
+    if server.is_empty() {
+        bail!("no server command given (expected `-- <command...>` or --tools-file)");
+    }
+    Ok((fetch_surface(server).await?, true))
+}
+
 async fn load_tools(tools_file: Option<&std::path::Path>, server: &[String]) -> Result<Vec<Value>> {
     if let Some(path) = tools_file {
         let text = std::fs::read_to_string(path)
@@ -309,7 +346,7 @@ async fn load_tools(tools_file: Option<&std::path::Path>, server: &[String]) -> 
     if server.is_empty() {
         bail!("no server command given (expected `-- <command...>` or --tools-file)");
     }
-    fetch_tools(server).await
+    Ok(fetch_surface(server).await?.tools)
 }
 
 fn spawn_server(server: &[String]) -> Result<Child> {
@@ -345,17 +382,17 @@ async fn await_response(lines: &mut Lines<BufReader<ChildStdout>>, id: i64) -> R
         let message: Value = serde_json::from_str(&line)
             .with_context(|| format!("server emitted non-JSON on stdout: {line}"))?;
         if message.get("method").is_none() && message.get("id") == Some(&json!(id)) {
-            if let Some(error) = message.get("error") {
-                bail!("MCP server returned an error: {error}");
-            }
             return Ok(message);
         }
         // Notifications / server-initiated requests: ignore while fetching.
     }
 }
 
-/// Spawn the server, run the MCP handshake, and fetch `tools/list`.
-async fn fetch_tools(server: &[String]) -> Result<Vec<Value>> {
+/// Spawn the server, run the MCP handshake, and fetch `tools/list`,
+/// `prompts/list`, `resources/list`, and `resources/templates/list`.
+/// Surfaces the server does not implement (JSON-RPC method-not-found
+/// or absent capability) come back empty rather than failing the lock.
+async fn fetch_surface(server: &[String]) -> Result<Surface> {
     let mut child = spawn_server(server)?;
     let stdout = child.stdout.take().context("server stdout unavailable")?;
     let mut lines = BufReader::new(stdout).lines();
@@ -372,26 +409,73 @@ async fn fetch_tools(server: &[String]) -> Result<Vec<Value>> {
         }),
     )
     .await?;
-    await_response(&mut lines, 1).await?;
+    let init = await_response(&mut lines, 1).await?;
+    if let Some(error) = init.get("error") {
+        bail!("MCP server returned an error on initialize: {error}");
+    }
+    let capabilities = init
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     send_line(
         &mut child,
         &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     )
     .await?;
-    send_line(
-        &mut child,
-        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-    )
-    .await?;
-    let response = await_response(&mut lines, 2).await?;
+
+    let mut surface = Surface::default();
+    let mut next_id = 2i64;
+    // (method, capability key, result key, required?)
+    for (method, capability, key, required) in [
+        ("tools/list", "tools", "tools", true),
+        ("prompts/list", "prompts", "prompts", false),
+        ("resources/list", "resources", "resources", false),
+        (
+            "resources/templates/list",
+            "resources",
+            "resourceTemplates",
+            false,
+        ),
+    ] {
+        if !required && capabilities.get(capability).is_none() {
+            continue;
+        }
+        let id = next_id;
+        next_id += 1;
+        send_line(
+            &mut child,
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {}}),
+        )
+        .await?;
+        let response = await_response(&mut lines, id).await?;
+        if let Some(error) = response.get("error") {
+            if required {
+                bail!("MCP server returned an error on {method}: {error}");
+            }
+            eprintln!("mcp-lock: note: {method} unavailable ({error}); locking it as empty");
+            continue;
+        }
+        let items = response
+            .get("result")
+            .and_then(|r| r.get(key))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        match key {
+            "tools" => surface.tools = items,
+            "prompts" => surface.prompts = items,
+            _ => surface.resources.extend(items),
+        }
+    }
 
     let _ = child.kill().await;
-    extract_tools(&response)
+    Ok(surface)
 }
 
 /// Transparent proxy: client stdin → server stdin, server stdout →
-/// client stdout, verifying every tools/list response on the way back.
+/// client stdout, verifying every list response on the way back.
 /// On mismatch the response is replaced with a JSON-RPC error, the
 /// upstream is terminated, and the proxy exits non-zero.
 async fn run_proxy(lock: Lockfile, server: &[String]) -> Result<()> {
@@ -426,9 +510,13 @@ async fn run_proxy(lock: Lockfile, server: &[String]) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        // Verify tool-list responses; forward everything else verbatim.
+        // Verify list responses (tools/prompts/resources); forward
+        // everything else verbatim.
         if let Ok(message) = serde_json::from_str::<Value>(&line) {
-            if let Ok(Some(diff)) = check_tools_response(&lock, &message) {
+            if let Ok(Some(diff)) = check_surface_response(&lock, &message) {
+                for warning in &diff.warnings {
+                    eprintln!("mcp-lock: warning: {warning}");
+                }
                 if !diff.is_empty() {
                     let id = message.get("id").cloned().unwrap_or(Value::Null);
                     let error = json!({
@@ -437,7 +525,7 @@ async fn run_proxy(lock: Lockfile, server: &[String]) -> Result<()> {
                         "error": {
                             "code": -32010,
                             "message": format!(
-                                "mcp-lock: tool schema mismatch blocked (possible rug-pull):\n{diff}"
+                                "mcp-lock: MCP surface mismatch blocked (possible rug-pull):\n{diff}"
                             )
                         }
                     });
@@ -460,7 +548,7 @@ async fn run_proxy(lock: Lockfile, server: &[String]) -> Result<()> {
     let _ = child.kill().await;
 
     if let Some(diff) = blocked {
-        eprintln!("mcp-lock: BLOCKED tool-list rug-pull and terminated upstream:\n{diff}");
+        eprintln!("mcp-lock: BLOCKED rug-pull and terminated upstream:\n{diff}");
         std::process::exit(2);
     }
     Ok(())
