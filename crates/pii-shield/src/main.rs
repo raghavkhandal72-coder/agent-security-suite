@@ -89,6 +89,22 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("completions") {
+        use clap::CommandFactory;
+        let shell: clap_complete::Shell = std::env::args()
+            .nth(2)
+            .as_deref()
+            .unwrap_or("bash")
+            .parse()
+            .unwrap_or(clap_complete::Shell::Bash);
+        clap_complete::generate(
+            shell,
+            &mut Args::command(),
+            "pii-shield",
+            &mut std::io::stdout(),
+        );
+        return Ok(());
+    }
     let args = Args::parse();
     match args.command {
         Cmd::Filter {
