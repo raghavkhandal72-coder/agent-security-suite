@@ -1,0 +1,30 @@
+.TH PII-SHIELD 1
+.SH NAME
+pii-shield
+.SH SYNOPSIS
+.br
+Redact PII and secrets before they reach a cloud LLM
+.br
+
+.br
+Usage: pii-shield <COMMAND>
+.br
+
+.br
+Commands:
+.br
+  serve    Run the local HTTP proxy
+.br
+  filter   Redact stdin to stdout (pipeline use)
+.br
+  restore  Restore placeholders in stdin using a map written by `filter`
+.br
+  help     Print this message or the help of the given subcommand(s)
+.br
+
+.br
+Options:
+.br
+  -h, --help     Print help
+.br
+  -V, --version  Print version

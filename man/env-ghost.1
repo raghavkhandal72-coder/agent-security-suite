@@ -1,0 +1,44 @@
+.TH ENV-GHOST 1
+.SH NAME
+env-ghost
+.SH SYNOPSIS
+.br
+Inject keychain secrets into a child process — no .env on disk
+.br
+
+.br
+Usage: env-ghost [OPTIONS] <COMMAND>
+.br
+
+.br
+Commands:
+.br
+  run          Run a command with secrets injected into its environment
+.br
+  set          Store a secret in the OS keychain (prompts without echo on a TTY, otherwise reads stdin)
+.br
+  delete       Delete a secret from the keychain and the registry
+.br
+  import       Import an existing .env file into the keychain (1-command migration). Verifies every key by reading it back; values are never printed. With --shred, securely overwrites and deletes the .env afterwards and ensures .gitignore covers it
+.br
+  list         List stored secret names (never values)
+.br
+  check        Verify secrets exist without printing values (CI pre-flight). With no names, checks everything in the registry. Exits 2 if any are missing or empty
+.br
+  completions  Print shell completions (bash, zsh, fish, elvish, powershell). e.g. `env-ghost completions zsh > ~/.zfunc/_env-ghost`
+.br
+  direnv       Print `export NAME='value'` lines for direnv. Put `eval "$(env-ghost direnv)"` in .envrc (see --envrc), or `eval "$(env-ghost direnv NAME ...)"` for specific secrets. This is the one explicit command whose stdout carries values; never redirect it to a file
+.br
+  help         Print this message or the help of the given subcommand(s)
+.br
+
+.br
+Options:
+.br
+      --policy <POLICY>        Unified policy.toml (only [audit] log_path applies here)
+.br
+      --audit-log <AUDIT_LOG>  Append hash-chained audit entries (secret names only) to this JSONL file. Overrides policy and ENV_GHOST_AUDIT_LOG
+.br
+  -h, --help                   Print help
+.br
+  -V, --version                Print version
