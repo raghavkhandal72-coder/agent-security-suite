@@ -17,6 +17,13 @@
 
 ---
 
+
+<div align="center">
+
+<img src="assets/demo.gif" alt="agent-security-suite demo — real output" width="860">
+
+</div>
+
 ## Why
 
 Coding agents run on your machine, read your project folder, call tools you
