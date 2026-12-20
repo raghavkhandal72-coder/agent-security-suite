@@ -52,6 +52,7 @@ they cover the local-agent trust boundary end to end.
 | [`pii-shield`](#pii-shield) | PII/secrets leaking to cloud LLMs | `pii-shield serve --upstream https://api.openai.com` |
 | [`env-ghost`](#env-ghost) | `.env` files on disk | `env-ghost run --secret OPENAI_API_KEY -- npm start` |
 | [`slop-guard`](#slop-guard) | Hallucinated-package installs | `slop-guard check .` |
+| `agent-suite` | Seeing it all at once (TUI dashboard) | `agent-suite tui .` |
 
 ## ⚡ 30-second quickstart
 
@@ -67,6 +68,9 @@ mcp-lock lock --output mcp.lock -- npx -y some-mcp-server
 # 1-command auto-setup: wrap every MCP server in your client config
 # with `mcp-lock proxy` (backs up the config first, idempotent)
 mcp-lock init --client cursor   # or claude | codex | vscode
+
+# 2-pane TUI dashboard: findings | policy · lockfile · audit log
+agent-suite tui .
 ```
 
 ## 👀 Real demo output
@@ -457,9 +461,26 @@ gh attestation verify <artifact.tar.gz> --repo raghavkhandal72-coder/agent-secur
 sha256sum --check SHA256SUMS
 ```
 
+## agent-suite tui — 2-pane dashboard
+
+`agent-suite tui [PATH] [--policy policy.toml] [--audit-log audit.jsonl]
+[--lock mcp.lock]` opens a dark, Codex-style split-pane terminal UI
+(ratatui + crossterm):
+
+- **Left pane** — slop-guard findings for the manifests under `PATH`
+  (offline heuristics, no network) plus `mcp.lock` pinned tools,
+  with red/green diff lines for the selected item.
+- **Right pane** — `policy.toml` summary, lockfile status
+  (tools/prompts/resources), and the hash-chained audit log with
+  live chain verification.
+- **Bottom bar** — `↑/↓ navigate · / filter · Tab switch pane · q quit`.
+
+Terminal state is restored on exit and on panic; non-TTY runs
+(pipes, CI) exit with a clear error instead of garbling output.
+
 ## Proof
 
-**74/74 tests passing** (`cargo test --workspace`), clippy clean with
+**78/78 tests passing** (`cargo test --workspace`), clippy clean with
 `-D warnings`, fmt checked — in CI on Linux/macOS/Windows. Per crate:
 suite-policy 4 (policy parsing, audit chain + tamper detection),
 mcp-lock 11 (canonical hashing, lock→verify→mutated-description blocked,

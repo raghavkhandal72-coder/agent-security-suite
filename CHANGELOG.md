@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `agent-suite tui [PATH]` — new crate/binary: dark Codex-style
+  2-pane TUI (ratatui + crossterm). Left: slop-guard findings
+  (offline) + `mcp.lock` pinned-surface status with red/green diff
+  lines. Right: `policy.toml` summary, lockfile status, and the
+  hash-chained audit log with chain verification. Bottom bar:
+  `↑/↓ navigate · / filter · Tab switch pane · q quit`. Terminal
+  restored on exit/panic; non-TTY runs error clearly. Headless
+  state + TestBackend render tests.
 - env-ghost: `import <path> [--shred] [--dry-run] [--force]
   [--backend keychain|env]` 1-command .env migration — full dotenv
   parsing (export prefix, single/double quotes + escapes, comments,
