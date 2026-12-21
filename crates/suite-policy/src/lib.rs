@@ -7,6 +7,9 @@
 //! comments. Unknown sections/keys are rejected so a typo in a security
 //! policy fails loudly instead of silently doing nothing.
 
+pub mod alert;
+pub use alert::{alert_from_env, AlertConfig};
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};

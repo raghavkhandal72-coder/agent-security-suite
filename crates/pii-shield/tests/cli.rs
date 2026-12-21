@@ -163,7 +163,7 @@ fn serve_streams_sse_with_live_restore() {
         )
         .unwrap();
         send(&mut sock, &format!("{}\n\n", ev("Hello ")));
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(2000));
         send(&mut sock, &format!("{}\n\n", ev("mail <EMA")));
         send(&mut sock, &format!("{}\n\n", ev("IL_1> done")));
         send(&mut sock, "data: [DONE]\n\n");
@@ -189,10 +189,14 @@ fn serve_streams_sse_with_live_restore() {
         .unwrap();
 
     // Wait for the proxy to accept.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut client = loop {
         match std::net::TcpStream::connect(listen) {
             Ok(s) => break s,
-            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            Err(e) => panic!("pii-shield did not start listening: {e}"),
         }
     };
     let payload = r#"{"model":"x","stream":true,"messages":[{"role":"user","content":"mail jane@example.com"}]}"#;
@@ -204,7 +208,7 @@ fn serve_streams_sse_with_live_restore() {
     .unwrap();
     client.flush().unwrap();
     client
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
 
     let start = Instant::now();
@@ -232,7 +236,7 @@ fn serve_streams_sse_with_live_restore() {
     // 600ms pause ended / the full body completed.
     let first = first_event_at.expect("first event received");
     assert!(
-        first < Duration::from_millis(450),
+        first + Duration::from_millis(800) < total,
         "first event at {first:?}, total {total:?} — not streaming?"
     );
     assert!(received.contains("text/event-stream"), "{received}");

@@ -12,8 +12,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.75+](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#install)
+[![crates.io](https://img.shields.io/crates/v/mcp-lock.svg)](https://crates.io/crates/mcp-lock)
 
-*51/51 tests passing · single binaries · no account, no cloud, no telemetry*
+*99/99 tests passing · single binaries · no account, no cloud, no telemetry*
 
 </div>
 
@@ -566,7 +567,7 @@ and re-run `mcp-lock lock`. Explicit acceptance is the feature.
 | --- | --- |
 | [mcp-keepalive](https://github.com/raghavkhandal72-coder/mcp-keepalive) | MCP proxy that survives server crashes: restart + session rehydration + request replay |
 | [cybersec-agent-skills](https://github.com/raghavkhandal72-coder/cybersec-agent-skills) | Security audit skills with executable scanners, SARIF + CBOM output |
-| [pqc-ast](https://github.com/raghavkhandal72-coder/pqc-ast) | Tree-sitter source scanner for quantum-vulnerable crypto in 10 languages (Rust, Python, JS/TS, Go, Java, C#, C/C++, Swift) |
+| [pqc-ast](https://github.com/raghavkhandal72-coder/pqc-ast) | Tree-sitter source scanner for quantum-vulnerable crypto in 11 languages (Rust, Python, JS/TS, Go, Java, C#, C/C++, Swift, Kotlin) |
 | **agent-security-suite** (this repo) | `mcp-lock`, `pii-shield`, `env-ghost`, `slop-guard` — local guardrails for AI agents |
 
 ## Development
@@ -591,6 +592,45 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: bug fixes come with a
 regression test; fmt, clippy `-D warnings`, and the full suite must pass;
 keep each tool single-purpose and dependency-light.
 
+## Doctor, completions, transitive audit
+
+```sh
+agent-suite doctor .                 # health check (binaries, policy, lock, audit, keychain)
+agent-suite doctor . --sound         # + terminal ring if a check FAILs (opt-in)
+env-ghost completions zsh            # shell completions (bash/zsh/fish/...)
+env-ghost direnv --envrc             # .envrc snippet; secrets from keychain, no .env
+slop-guard check . --offline --transitive   # full Cargo.lock graph audit
+```
+
+`agent-suite demo` inspects a bundled typosquat sample. Install also via `cargo binstall <crate>`, Docker, or Nix — definitions in-repo, verify locally. See docs/TROUBLESHOOTING.md.
+
+### 🔔 Ring me when something is wrong (opt-in alerts)
+
+Nothing makes noise by default. Opt in and the suite rings/alerts you
+when `doctor` fails, `mcp-lock` blocks a rug-pull, or audit-chain
+verification detects tampering:
+
+```sh
+agent-suite doctor . --alert bell,desktop        # terminal ring + OS notification
+export AGENT_SUITE_ALERT=bell,desktop,webhook    # same for mcp-lock blocks / audit failures
+export AGENT_SUITE_ALERT_WEBHOOK=https://hooks.example.com/...  # JSON POST via curl
+```
+
+Alert payloads carry only the event name and a generic message — never
+secrets, PII, or tool contents. Webhook delivery needs `curl` on PATH;
+desktop uses `notify-send` (Linux), `osascript` (macOS), or a
+PowerShell balloon tip (Windows), best-effort.
+
+### 🔗 Use the whole ecosystem together
+
+```sh
+cargo install mcp-keepalive pqc-ast        # sibling repos, also on crates.io
+# cybersec-agent-skills: git clone https://github.com/raghavkhandal72-coder/cybersec-agent-skills
+mcp-keepalive -- mcp-lock proxy --lock mcp.lock -- <server>   # crash-proof + rug-pull-proof
+pqc-ast scan .                             # quantum-vulnerable crypto in your codebase
+agent-suite doctor .                       # one health check for the guardrails
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
@@ -604,13 +644,3 @@ MIT — see [LICENSE](LICENSE).
 </div>
 
 
-## Doctor, completions, transitive audit
-
-```sh
-agent-suite doctor .                 # health check (binaries, policy, lock, audit, keychain)
-env-ghost completions zsh            # shell completions (bash/zsh/fish/...)
-env-ghost direnv --envrc             # .envrc snippet; secrets from keychain, no .env
-slop-guard check . --offline --transitive   # full Cargo.lock graph audit
-```
-
-`agent-suite demo` inspects a bundled typosquat sample. Install also via `cargo binstall <crate>`, Docker, or Nix — definitions in-repo, verify locally. See docs/TROUBLESHOOTING.md.

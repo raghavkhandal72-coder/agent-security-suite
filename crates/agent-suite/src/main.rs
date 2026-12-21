@@ -61,6 +61,13 @@ enum Command {
         /// Skip the OS keychain probe (headless CI).
         #[arg(long)]
         skip_keychain: bool,
+        /// Ring/alert on failure: bell,desktop,webhook (opt-in;
+        /// webhook URL from AGENT_SUITE_ALERT_WEBHOOK).
+        #[arg(long)]
+        alert: Option<String>,
+        /// Shorthand for --alert bell (terminal ring on failure).
+        #[arg(long)]
+        sound: bool,
     },
 }
 
@@ -112,6 +119,8 @@ fn main() -> Result<()> {
             audit_log,
             lock,
             skip_keychain,
+            alert,
+            sound,
         } => {
             let checks = agent_suite::doctor::run_doctor(&agent_suite::doctor::DoctorOptions {
                 path,
@@ -123,6 +132,22 @@ fn main() -> Result<()> {
             });
             print!("{}", agent_suite::doctor::render_table(&checks));
             if agent_suite::doctor::has_failures(&checks) {
+                let spec = if sound {
+                    "bell".to_string()
+                } else {
+                    alert.clone().unwrap_or_default()
+                };
+                let cfg = if spec.is_empty() {
+                    suite_policy::AlertConfig::from_env()
+                } else {
+                    suite_policy::AlertConfig::parse(
+                        &spec,
+                        std::env::var("AGENT_SUITE_ALERT_WEBHOOK").ok(),
+                    )
+                };
+                for line in cfg.notify("doctor-failure", "agent-suite doctor found failures") {
+                    eprintln!("agent-suite alert [doctor-failure] {line}");
+                }
                 std::process::exit(1);
             }
             Ok(())
@@ -179,6 +204,7 @@ fn run_demo() -> Result<()> {
     }
     println!("\n{}", dash.summary);
     println!("Try it:  agent-suite tui .   |   agent-suite doctor .");
+    println!("✓ connected — thank you for using agent-security-suite");
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

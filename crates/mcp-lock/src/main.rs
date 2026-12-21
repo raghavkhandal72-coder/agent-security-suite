@@ -61,7 +61,7 @@ fn resolve_preset(
     }
     Ok(lock.map_or(Preset::Strict, |l| l.preset()))
 }
-use suite_policy::{append_audit_opt, resolve_audit_path, verify_chain, Policy};
+use suite_policy::{alert_from_env, append_audit_opt, resolve_audit_path, verify_chain, Policy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -311,6 +311,10 @@ async fn main() -> Result<()> {
                     );
                     eprintln!("Review it with `mcp-lock diff --old <before.json> --new <after.json>`; if legitimate, re-run `mcp-lock lock` to accept it.");
                     if block {
+                        alert_from_env(
+                            "mcp-lock-block",
+                            "mcp-lock blocked an MCP surface mismatch (possible rug-pull)",
+                        );
                         std::process::exit(2);
                     }
                     eprintln!(
@@ -325,7 +329,16 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::AuditVerify { audit_log } => {
-            let count = verify_chain(&audit_log)?;
+            let count = match verify_chain(&audit_log) {
+                Ok(n) => n,
+                Err(e) => {
+                    alert_from_env(
+                        "audit-verify-failure",
+                        "audit log hash-chain verification failed (possible tampering)",
+                    );
+                    return Err(e);
+                }
+            };
             println!(
                 "audit log OK — {count} entr{} hash-chained, no tampering detected",
                 if count == 1 { "y" } else { "ies" }
@@ -665,6 +678,10 @@ async fn run_proxy(lock: Lockfile, preset: Preset, server: &[String]) -> Result<
 
     if let Some(diff) = blocked {
         eprintln!("mcp-lock: BLOCKED rug-pull and terminated upstream:\n{diff}");
+        alert_from_env(
+            "mcp-lock-block",
+            "mcp-lock blocked a rug-pull and terminated the upstream MCP server",
+        );
         std::process::exit(2);
     }
     Ok(())

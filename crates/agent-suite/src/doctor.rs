@@ -61,9 +61,12 @@ fn find_on_path(name: &str, path_env: &str) -> Option<PathBuf> {
         }
         #[cfg(windows)]
         {
-            let exe = dir.join(format!("{name}.exe"));
-            if exe.is_file() {
-                return Some(exe);
+            // PATHEXT-style: cargo/brew ship .exe, shims are .bat/.cmd.
+            for ext in ["exe", "bat", "cmd"] {
+                let cand = dir.join(format!("{name}.{ext}"));
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     }
@@ -254,6 +257,13 @@ pub fn render_table(checks: &[Check]) -> String {
     out.push_str(&format!(
         "{ok} ok · {warn} warning(s) · {fail} failure(s)\n"
     ));
+    if fail == 0 {
+        out.push_str("✓ connected — thank you for using agent-security-suite\n");
+    } else {
+        out.push_str(
+            "✗ action needed — fix the FAIL line(s) above, then re-run `agent-suite doctor`\n",
+        );
+    }
     out
 }
 
@@ -329,7 +339,13 @@ mod tests {
     #[test]
     fn finds_binary_on_injected_path() {
         let dir = fixture("bin");
+        #[cfg(windows)]
+        let fake = dir.join("mcp-lock.bat");
+        #[cfg(not(windows))]
         let fake = dir.join("mcp-lock");
+        #[cfg(windows)]
+        std::fs::write(&fake, "@echo off\r\necho mcp-lock 0.2.0\r\n").unwrap();
+        #[cfg(not(windows))]
         std::fs::write(&fake, "#!/bin/sh\necho 'mcp-lock 0.2.0'\n").unwrap();
         #[cfg(unix)]
         {
