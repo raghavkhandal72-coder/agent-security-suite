@@ -4,13 +4,18 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn temp_dir() -> PathBuf {
+    // Atomic counter: parallel tests on macOS can share a coarse
+    // SystemTime tick and collide on the same directory, then one
+    // test's cleanup deletes another test's files mid-run.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "mcp-lock-test-{}-{}",
+        "mcp-lock-test-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
