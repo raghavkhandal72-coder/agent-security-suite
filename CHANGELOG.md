@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added (posture report)
+- `agent-suite report [PATH] [--html <file>] [--json]`: one shareable
+  security-posture report aggregating doctor checks, mcp.lock status,
+  policy.toml summary, hash-chained audit verification, and offline
+  slop-guard findings (deduped per package), with a transparent
+  heuristic score/grade. HTML is self-contained (inline CSS, no
+  scripts/external assets) and escapes all interpolated data; JSON
+  shape is stable for CI. Exit nonzero when action is needed.
+
 ### Added (batch A)
 - `agent-suite doctor [PATH]`: health check table — suite binaries
   on PATH with versions, policy.toml validity, mcp.lock status

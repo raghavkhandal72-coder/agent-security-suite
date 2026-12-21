@@ -69,6 +69,29 @@ enum Command {
         #[arg(long)]
         sound: bool,
     },
+    /// One shareable security-posture report: doctor checks,
+    /// mcp.lock, policy.toml, audit chain, slop-guard findings.
+    /// Exits nonzero when the posture needs action.
+    Report {
+        /// Project directory to inspect.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// Skip the OS keychain probe (headless CI).
+        #[arg(long)]
+        skip_keychain: bool,
+        /// Write a self-contained HTML report to this file.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Print machine-readable JSON instead of the text summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// RAII terminal restore: runs on normal exit, early return, and
@@ -148,6 +171,52 @@ fn main() -> Result<()> {
                 for line in cfg.notify("doctor-failure", "agent-suite doctor found failures") {
                     eprintln!("agent-suite alert [doctor-failure] {line}");
                 }
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Report {
+            path,
+            policy,
+            audit_log,
+            lock,
+            skip_keychain,
+            html,
+            json,
+        } => {
+            let report = agent_suite::report::build_report(&agent_suite::report::ReportOptions {
+                path,
+                policy,
+                audit_log,
+                lock,
+                skip_keychain,
+                path_env: None,
+            });
+            if let Some(file) = &html {
+                std::fs::write(file, agent_suite::report::render_html(&report))?;
+                println!("report written to {}", file.display());
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&agent_suite::report::to_json(&report))?
+                );
+            } else if html.is_none() {
+                print!("{}", agent_suite::report::render_text(&report));
+            } else {
+                println!(
+                    "posture score: {}/100 (grade {}){}",
+                    report.score,
+                    report.grade,
+                    if report.needs_action() {
+                        " — ACTION NEEDED"
+                    } else {
+                        ""
+                    }
+                );
+                println!("✓ connected — thank you for using agent-security-suite");
+            }
+            if report.needs_action() {
                 std::process::exit(1);
             }
             Ok(())

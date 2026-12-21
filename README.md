@@ -14,7 +14,7 @@
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#install)
 [![crates.io](https://img.shields.io/crates/v/mcp-lock.svg)](https://crates.io/crates/mcp-lock)
 
-*99/99 tests passing · single binaries · no account, no cloud, no telemetry*
+*104/104 tests passing · single binaries · no account, no cloud, no telemetry*
 
 </div>
 
@@ -597,10 +597,21 @@ keep each tool single-purpose and dependency-light.
 ```sh
 agent-suite doctor .                 # health check (binaries, policy, lock, audit, keychain)
 agent-suite doctor . --sound         # + terminal ring if a check FAILs (opt-in)
+agent-suite report .                 # one shareable security-posture report (score + grade)
+agent-suite report . --html report.html   # self-contained HTML, inline CSS, no external assets
+agent-suite report . --json          # machine-readable posture for CI/dashboards
 env-ghost completions zsh            # shell completions (bash/zsh/fish/...)
 env-ghost direnv --envrc             # .envrc snippet; secrets from keychain, no .env
 slop-guard check . --offline --transitive   # full Cargo.lock graph audit
 ```
+
+`agent-suite report` aggregates doctor checks, mcp.lock status,
+policy.toml summary, audit-chain verification, and offline slop-guard
+findings into one artifact with a transparent heuristic score
+(100 −20/FAIL, −3/WARN capped −15, −10/blocked capped −40,
+−2/warning capped −10 — a triage aid, not a certification). HTML
+output escapes every interpolated value and makes no network calls.
+Exit is nonzero when the posture needs action.
 
 `agent-suite demo` inspects a bundled typosquat sample. Install also via `cargo binstall <crate>`, Docker, or Nix — definitions in-repo, verify locally. See docs/TROUBLESHOOTING.md.
 
