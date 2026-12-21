@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 
 pub mod doctor;
 pub mod init;
+pub mod lease;
 pub mod report;
+pub mod sandbox;
+pub mod shadow;
 pub mod tarpit;
 
 use anyhow::{bail, Result};
