@@ -76,6 +76,22 @@ impl Drop for TerminalGuard {
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("completions") {
+        use clap::CommandFactory;
+        let shell: clap_complete::Shell = std::env::args()
+            .nth(2)
+            .as_deref()
+            .unwrap_or("bash")
+            .parse()
+            .unwrap_or(clap_complete::Shell::Bash);
+        clap_complete::generate(
+            shell,
+            &mut Cli::command(),
+            "agent-suite",
+            &mut std::io::stdout(),
+        );
+        return Ok(());
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Tui {
