@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added (Reverse-Uno Tarpit)
+- `agent-suite tarpit [--file F] [--rounds N] [--detect-only]
+  [--json]`: bounded deception defence. Prompt-injection patterns in
+  stdin/file input trigger a finite maze of synthetic decoy rounds
+  (fake `.env`/config fragments, `CANARY-FAKE-…` markers,
+  `example.invalid` hosts — never real or echoed secrets, no
+  network); rounds clamp to 1..=50 with a decoy byte cap, benign
+  input passes through, exit 1 when triggered, event logged to
+  stderr. Pattern-based and evadable — a time-wasting layer, not a
+  replacement for blocking; use only on your own systems.
+
 ### Added (one-command init)
 - `agent-suite init [PATH] [--preset strict|balanced|relaxed]
   [--force] [--dry-run]`: generates a commented preset `policy.toml`

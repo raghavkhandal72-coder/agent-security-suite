@@ -22,8 +22,34 @@ use ratatui::Terminal;
     about = "agent-security-suite dashboard"
 )]
 struct Cli {
+    /// Reverse-Uno Tarpit (opt-in, off by default): read stdin (or
+    /// --file); benign input passes through unchanged (exit 0), but
+    /// prompt-injection patterns get a bounded maze of synthetic
+    /// CANARY-FAKE decoys instead of real content (exit 1). Hard
+    /// caps: --rounds clamped to 1..=50, --max-bytes to 1..=65536.
+    /// Equivalent to the `tarpit` subcommand.
+    #[arg(long)]
+    tarpit: bool,
+    /// Tarpit input file (default: stdin). Requires --tarpit.
+    #[arg(long, requires = "tarpit")]
+    file: Option<PathBuf>,
+    /// Tarpit decoy rounds when triggered (default 5, hard max 50).
+    #[arg(long, requires = "tarpit")]
+    rounds: Option<usize>,
+    /// Tarpit decoy-payload byte budget (default 8192, hard max 65536).
+    #[arg(long, requires = "tarpit")]
+    max_bytes: Option<usize>,
+    /// Tarpit seed: same seed ⇒ identical canary maze.
+    #[arg(long, requires = "tarpit")]
+    seed: Option<u64>,
+    /// Tarpit: report detection only, emit no decoys.
+    #[arg(long, requires = "tarpit")]
+    detect_only: bool,
+    /// Tarpit: print machine-readable JSON (audit line stays on stderr).
+    #[arg(long, requires = "tarpit")]
+    json: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -109,6 +135,33 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Reverse-Uno Tarpit: if stdin/file input matches prompt-
+    /// injection patterns, emit a bounded maze of synthetic decoys
+    /// (CANARY-FAKE markers, example.invalid) instead of a plain
+    /// block. Benign input passes through unchanged (exit 0);
+    /// triggered input exits 1. Hard caps: rounds 1..=50,
+    /// decoy bytes 1..=65536 — never infinite. Use only on systems
+    /// you own. (Same as the top-level --tarpit flag.)
+    Tarpit {
+        /// Input file to inspect (default: read stdin).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Decoy rounds to emit when triggered (default 5, clamped 1..=50).
+        #[arg(long, default_value_t = agent_suite::tarpit::DEFAULT_ROUNDS)]
+        rounds: usize,
+        /// Decoy-payload byte budget (default 8192, clamped 1..=65536).
+        #[arg(long, default_value_t = agent_suite::tarpit::DEFAULT_MAX_BYTES)]
+        max_bytes: usize,
+        /// Seed for deterministic canary markers (same seed, same maze).
+        #[arg(long, default_value_t = agent_suite::tarpit::DEFAULT_SEED)]
+        seed: u64,
+        /// Only report detection; emit no decoys.
+        #[arg(long)]
+        detect_only: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// RAII terminal restore: runs on normal exit, early return, and
@@ -140,20 +193,43 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    if cli.tarpit {
+        if cli.command.is_some() {
+            anyhow::bail!("--tarpit cannot be combined with a subcommand");
+        }
+        return run_tarpit(
+            cli.file,
+            agent_suite::tarpit::TarpitOptions {
+                rounds: cli.rounds.unwrap_or(agent_suite::tarpit::DEFAULT_ROUNDS),
+                max_bytes: cli
+                    .max_bytes
+                    .unwrap_or(agent_suite::tarpit::DEFAULT_MAX_BYTES),
+                seed: cli.seed.unwrap_or(agent_suite::tarpit::DEFAULT_SEED),
+                detect_only: cli.detect_only,
+            },
+            cli.json,
+        );
+    }
     match cli.command {
-        Command::Tui {
+        None => {
+            use clap::CommandFactory;
+            Cli::command().print_help()?;
+            println!();
+            anyhow::bail!("no subcommand given (try `agent-suite --tarpit` or `agent-suite tui .`)")
+        }
+        Some(Command::Tui {
             path,
             policy,
             audit_log,
             lock,
-        } => run_tui(LoadOptions {
+        }) => run_tui(LoadOptions {
             path,
             policy,
             audit_log,
             lock,
         }),
-        Command::Demo => run_demo(),
-        Command::Doctor {
+        Some(Command::Demo) => run_demo(),
+        Some(Command::Doctor {
             path,
             policy,
             audit_log,
@@ -161,7 +237,7 @@ fn main() -> Result<()> {
             skip_keychain,
             alert,
             sound,
-        } => {
+        }) => {
             let checks = agent_suite::doctor::run_doctor(&agent_suite::doctor::DoctorOptions {
                 path,
                 policy,
@@ -192,12 +268,12 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Init {
+        Some(Command::Init {
             path,
             preset,
             force,
             dry_run,
-        } => {
+        }) => {
             let report = agent_suite::init::run_init(&agent_suite::init::InitOptions {
                 path,
                 preset: agent_suite::init::Preset::parse(&preset)?,
@@ -207,7 +283,7 @@ fn main() -> Result<()> {
             print!("{}", agent_suite::init::render_report(&report));
             Ok(())
         }
-        Command::Report {
+        Some(Command::Report {
             path,
             policy,
             audit_log,
@@ -215,7 +291,7 @@ fn main() -> Result<()> {
             skip_keychain,
             html,
             json,
-        } => {
+        }) => {
             let report = agent_suite::report::build_report(&agent_suite::report::ReportOptions {
                 path,
                 policy,
@@ -253,7 +329,66 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some(Command::Tarpit {
+            file,
+            rounds,
+            max_bytes,
+            seed,
+            detect_only,
+            json,
+        }) => run_tarpit(
+            file,
+            agent_suite::tarpit::TarpitOptions {
+                rounds,
+                max_bytes,
+                seed,
+                detect_only,
+            },
+            json,
+        ),
     }
+}
+
+/// Shared by `--tarpit` and the `tarpit` subcommand. Benign input
+/// passes through to stdout unchanged (exit 0); injection patterns
+/// get the bounded decoy maze instead of real content (exit 1).
+/// The audit line always goes to stderr so `--json` stdout stays
+/// machine-readable.
+fn run_tarpit(
+    file: Option<PathBuf>,
+    opts: agent_suite::tarpit::TarpitOptions,
+    json: bool,
+) -> Result<()> {
+    let input = match &file {
+        Some(f) => std::fs::read_to_string(f)?,
+        None => {
+            use std::io::Read;
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            buf
+        }
+    };
+    let result = agent_suite::tarpit::run_with_options(&input, &opts);
+    eprintln!(
+        "agent-suite tarpit event: engaged={} rules={:?} rounds={} bytes_served={} seed={}",
+        result.detection.triggered,
+        result.detection.rules,
+        result.rounds.len(),
+        result.bytes_served,
+        result.seed
+    );
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&agent_suite::tarpit::to_json(&result))?
+        );
+    } else {
+        print!("{}", agent_suite::tarpit::render_text(&result));
+    }
+    if result.detection.triggered {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn run_tui(opts: LoadOptions) -> Result<()> {
