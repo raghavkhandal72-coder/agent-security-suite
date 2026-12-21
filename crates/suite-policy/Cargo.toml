@@ -1,15 +1,21 @@
 [package]
-name = "suite-policy"
+name = "agent-security-suite-policy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+keywords = ["policy", "audit-log", "security", "agent"]
+categories = ["development-tools", "config"]
+readme = "README.md"
 description = "Shared policy.toml parsing and hash-chained audit log for agent-security-suite"
-publish = false
 
 [dependencies]
 anyhow.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[lib]
+name = "suite_policy"
+path = "src/lib.rs"
