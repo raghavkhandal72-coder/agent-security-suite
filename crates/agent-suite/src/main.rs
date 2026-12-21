@@ -69,6 +69,23 @@ enum Command {
         #[arg(long)]
         sound: bool,
     },
+    /// One-command setup: preset policy.toml + .gitignore secret
+    /// entries + next-steps checklist. Never overwrites existing
+    /// files without --force; never fabricates an mcp.lock.
+    Init {
+        /// Project directory to set up (created if missing).
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Enforcement preset: strict, balanced (default), relaxed.
+        #[arg(long, default_value = "balanced", value_parser = ["strict", "balanced", "relaxed"])]
+        preset: String,
+        /// Replace an existing policy.toml.
+        #[arg(long)]
+        force: bool,
+        /// Print what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// One shareable security-posture report: doctor checks,
     /// mcp.lock, policy.toml, audit chain, slop-guard findings.
     /// Exits nonzero when the posture needs action.
@@ -173,6 +190,21 @@ fn main() -> Result<()> {
                 }
                 std::process::exit(1);
             }
+            Ok(())
+        }
+        Command::Init {
+            path,
+            preset,
+            force,
+            dry_run,
+        } => {
+            let report = agent_suite::init::run_init(&agent_suite::init::InitOptions {
+                path,
+                preset: agent_suite::init::Preset::parse(&preset)?,
+                force,
+                dry_run,
+            })?;
+            print!("{}", agent_suite::init::render_report(&report));
             Ok(())
         }
         Command::Report {

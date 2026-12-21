@@ -14,7 +14,7 @@
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#install)
 [![crates.io](https://img.shields.io/crates/v/mcp-lock.svg)](https://crates.io/crates/mcp-lock)
 
-*104/104 tests passing · single binaries · no account, no cloud, no telemetry*
+*111/111 tests passing · single binaries · no account, no cloud, no telemetry*
 
 </div>
 
@@ -595,6 +595,8 @@ keep each tool single-purpose and dependency-light.
 ## Doctor, completions, transitive audit
 
 ```sh
+agent-suite init .                   # one-command setup: preset policy.toml + .gitignore + checklist
+agent-suite init . --preset strict --dry-run   # preview; existing files never overwritten without --force
 agent-suite doctor .                 # health check (binaries, policy, lock, audit, keychain)
 agent-suite doctor . --sound         # + terminal ring if a check FAILs (opt-in)
 agent-suite report .                 # one shareable security-posture report (score + grade)
@@ -604,6 +606,15 @@ env-ghost completions zsh            # shell completions (bash/zsh/fish/...)
 env-ghost direnv --envrc             # .envrc snippet; secrets from keychain, no .env
 slop-guard check . --offline --transitive   # full Cargo.lock graph audit
 ```
+
+`agent-suite init [PATH] [--preset strict|balanced|relaxed] [--force]
+[--dry-run]` writes a commented preset `policy.toml`, appends only the
+missing secret/audit entries to `.gitignore` (`.env`, `*.pem`,
+`*.key`, `audit.jsonl` — `mcp.lock` deliberately stays committable),
+and prints a next-steps checklist. Existing files are never
+overwritten without `--force`, `--dry-run` writes nothing, and init
+never fabricates an `mcp.lock` — the checklist shows how to create a
+real one with `mcp-lock init`.
 
 `agent-suite report` aggregates doctor checks, mcp.lock status,
 policy.toml summary, audit-chain verification, and offline slop-guard

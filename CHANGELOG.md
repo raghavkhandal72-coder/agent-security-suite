@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added (one-command init)
+- `agent-suite init [PATH] [--preset strict|balanced|relaxed]
+  [--force] [--dry-run]`: generates a commented preset `policy.toml`
+  (verified to parse with the shared policy parser), appends only
+  missing secret/audit entries to `.gitignore`, and prints a
+  next-steps checklist. Existing files are never overwritten without
+  `--force`, `.gitignore` is append-only and idempotent, `--dry-run`
+  writes nothing, and no `mcp.lock` is fabricated — guidance shows
+  how to create a real one.
+
 ### Added (posture report)
 - `agent-suite report [PATH] [--html <file>] [--json]`: one shareable
   security-posture report aggregating doctor checks, mcp.lock status,

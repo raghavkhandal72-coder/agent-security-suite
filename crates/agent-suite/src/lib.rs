@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod doctor;
+pub mod init;
 pub mod report;
 
 use anyhow::{bail, Result};
