@@ -162,6 +162,170 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// OS-level sandbox (Linux): run a command under a Landlock
+    /// filesystem allowlist (+ fresh network namespace with
+    /// --deny-net) so it cannot touch /etc/passwd, ~/.ssh, or the
+    /// network at kernel level. Fails closed — the command does
+    /// not run — when enforcement is unavailable, unless
+    /// --best-effort is passed (loud warnings, degraded). Default
+    /// allowlist: system dirs read+exec, cwd read+write, /dev
+    /// basics; everything else is inaccessible. --deny-path
+    /// subtracts from an allowed parent. Non-Linux: dry-run only.
+    Sandbox {
+        /// Block all network (network namespace + Landlock TCP deny).
+        #[arg(long)]
+        deny_net: bool,
+        /// Path the child must not access (repeatable).
+        #[arg(long = "deny-path")]
+        deny_paths: Vec<PathBuf>,
+        /// Extra path granted read+write (repeatable).
+        #[arg(long = "allow-path")]
+        allow_paths: Vec<PathBuf>,
+        /// Working directory (default: current; granted read+write).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Do not grant the working directory.
+        #[arg(long)]
+        no_cwd: bool,
+        /// Print the resolved policy + enforcement availability; run nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Run degraded with warnings instead of failing closed.
+        #[arg(long)]
+        best_effort: bool,
+        /// Append a hash-chained audit entry to this ledger file.
+        #[arg(long = "sign-ledger")]
+        sign_ledger: Option<PathBuf>,
+        /// Command to run, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Shadow-Run Twin: run the command in an isolated copy of the
+    /// workdir (bounded copy, symlinks not followed) and print the
+    /// exact blast diff — created/modified/deleted files — plus
+    /// captured output. The real workdir is never touched. Network
+    /// is cut via network namespace where available and reported
+    /// honestly when it is not. (Alias: `agent-suite --shadow …`.)
+    Shadow {
+        /// Directory to shadow-copy (default: current).
+        #[arg(long, default_value = ".")]
+        workdir: PathBuf,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Refuse to copy more than this many files.
+        #[arg(long, default_value_t = agent_suite::shadow::DEFAULT_MAX_FILES)]
+        max_files: usize,
+        /// Refuse to copy more than this many bytes.
+        #[arg(long, default_value_t = agent_suite::shadow::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+        /// Kill the shadow command after this many seconds.
+        #[arg(long, default_value_t = agent_suite::shadow::DEFAULT_TIMEOUT_SECS)]
+        timeout_secs: u64,
+        /// Include .git in the shadow copy (skipped by default).
+        #[arg(long)]
+        include_git: bool,
+        /// Clear inherited environment (PATH kept).
+        #[arg(long)]
+        clear_env: bool,
+        /// Keep the shadow copy instead of deleting it.
+        #[arg(long)]
+        keep: bool,
+        /// Exit 1 when the blast diff is non-empty (CI gate).
+        #[arg(long)]
+        fail_on_change: bool,
+        /// Append a hash-chained audit entry to this ledger file.
+        #[arg(long = "sign-ledger")]
+        sign_ledger: Option<PathBuf>,
+        /// Command to shadow-run, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Ephemeral capability leases: time-boxed, scoped, call-counted
+    /// permissions (fs:read:src/* for 60s / 5 calls) instead of
+    /// permanent access. Token shown once, stored hashed.
+    /// (Alias: `agent-suite --lease …`.)
+    Lease {
+        #[command(subcommand)]
+        action: LeaseAction,
+    },
+    /// Verify the tamper-evident hash-chained audit ledger
+    /// (alias of `mcp-lock audit-verify`): editing, deleting, or
+    /// reordering any entry makes verification fail. Exit 1 on
+    /// tamper or unreadable ledger.
+    VerifyLedger {
+        /// Ledger JSONL path.
+        #[arg(long, default_value = "audit.jsonl")]
+        audit_log: PathBuf,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LeaseAction {
+    /// Issue a lease; the bearer token is printed exactly once.
+    Issue {
+        /// Granted scope kind:action:resource-glob (repeatable).
+        #[arg(long = "scope", required = true)]
+        scopes: Vec<String>,
+        /// Lifetime in seconds (clamped 1..=86400).
+        #[arg(long, default_value_t = agent_suite::lease::DEFAULT_TTL_SECS)]
+        ttl_secs: u64,
+        /// Maximum successful checks (clamped 1..=10000).
+        #[arg(long, default_value_t = agent_suite::lease::DEFAULT_MAX_CALLS)]
+        max_calls: u64,
+        /// Lease store JSON path (default ./.agent-suite-leases.json
+        /// or $AGENT_SUITE_LEASE_STORE).
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Print machine-readable JSON (includes the one-time token).
+        #[arg(long)]
+        json: bool,
+        /// Append a hash-chained audit entry to this ledger file.
+        #[arg(long = "sign-ledger")]
+        sign_ledger: Option<PathBuf>,
+    },
+    /// Check a lease against a requested scope; success consumes
+    /// one call. Exit 1 when denied (expired/exhausted/out-of-scope).
+    Check {
+        /// Lease id (optional; token is the credential).
+        #[arg(long)]
+        id: Option<String>,
+        /// Bearer token from `lease issue`.
+        #[arg(long)]
+        token: Option<String>,
+        /// Requested scope kind:action:resource.
+        #[arg(long, required = true)]
+        scope: String,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// Append a hash-chained audit entry to this ledger file.
+        #[arg(long = "sign-ledger")]
+        sign_ledger: Option<PathBuf>,
+    },
+    /// Revoke a lease immediately.
+    Revoke {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Append a hash-chained audit entry to this ledger file.
+        #[arg(long = "sign-ledger")]
+        sign_ledger: Option<PathBuf>,
+    },
+    /// List leases (ids, scopes, status — never tokens/hashes).
+    List {
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// RAII terminal restore: runs on normal exit, early return, and
@@ -176,7 +340,28 @@ impl Drop for TerminalGuard {
 }
 
 fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("completions") {
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(code) = agent_suite::sandbox::netns_probe_main(&argv) {
+        std::process::exit(code);
+    }
+    // Flag aliases: --shadow/--sandbox/--lease == subcommand forms.
+    let argv: Vec<String> = argv
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if i == 1 {
+                match a.as_str() {
+                    "--shadow" => "shadow".to_string(),
+                    "--sandbox" => "sandbox".to_string(),
+                    "--lease" => "lease".to_string(),
+                    _ => a,
+                }
+            } else {
+                a
+            }
+        })
+        .collect();
+    if argv.get(1).map(|s| s.as_str()) == Some("completions") {
         use clap::CommandFactory;
         let shell: clap_complete::Shell = std::env::args()
             .nth(2)
@@ -192,7 +377,7 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(argv);
     if cli.tarpit {
         if cli.command.is_some() {
             anyhow::bail!("--tarpit cannot be combined with a subcommand");
@@ -346,6 +531,343 @@ fn main() -> Result<()> {
             },
             json,
         ),
+        Some(Command::Sandbox {
+            deny_net,
+            deny_paths,
+            allow_paths,
+            cwd,
+            no_cwd,
+            dry_run,
+            best_effort,
+            sign_ledger,
+            command,
+        }) => run_sandbox(
+            agent_suite::sandbox::SandboxPolicy {
+                deny_net,
+                deny_paths,
+                allow_paths,
+                cwd,
+                no_cwd,
+                best_effort,
+            },
+            dry_run,
+            sign_ledger,
+            command,
+        ),
+        Some(Command::Shadow {
+            workdir,
+            json,
+            max_files,
+            max_bytes,
+            timeout_secs,
+            include_git,
+            clear_env,
+            keep,
+            fail_on_change,
+            sign_ledger,
+            command,
+        }) => run_shadow_cmd(
+            agent_suite::shadow::ShadowOptions {
+                workdir,
+                max_files,
+                max_bytes,
+                timeout_secs,
+                include_git,
+                clear_env,
+                keep,
+            },
+            json,
+            fail_on_change,
+            sign_ledger,
+            command,
+        ),
+        Some(Command::Lease { action }) => run_lease(action),
+        Some(Command::VerifyLedger { audit_log, json }) => run_verify_ledger(audit_log, json),
+    }
+}
+
+/// Append one hash-chained entry when --sign-ledger was given.
+/// Details carry program basenames/counts only, never full command
+/// lines or tokens (they may contain secrets).
+fn sign_ledger(path: &Option<PathBuf>, event: &str, details: serde_json::Value) -> Result<()> {
+    if let Some(path) = path {
+        let hash = suite_policy::append_audit(path, "agent-suite", event, details)?;
+        eprintln!(
+            "agent-suite ledger: signed {event} -> {} (hash {}…)",
+            path.display(),
+            &hash[..hash.len().min(12)]
+        );
+    }
+    Ok(())
+}
+
+fn program_name(command: &[String]) -> String {
+    command
+        .first()
+        .map(|c| {
+            std::path::Path::new(c)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| c.clone())
+        })
+        .unwrap_or_default()
+}
+
+fn run_sandbox(
+    policy: agent_suite::sandbox::SandboxPolicy,
+    dry_run: bool,
+    sign: Option<PathBuf>,
+    command: Vec<String>,
+) -> Result<()> {
+    agent_suite::sandbox::validate(&policy, &command)?;
+    if dry_run {
+        let rules = agent_suite::sandbox::resolve_rules(&policy)?;
+        let netns = if policy.deny_net {
+            agent_suite::sandbox::probe_net_namespace()
+        } else {
+            None
+        };
+        print!(
+            "{}",
+            agent_suite::sandbox::render_dry_run(
+                &policy,
+                &rules,
+                &command,
+                agent_suite::sandbox::landlock_abi(),
+                netns,
+            )
+        );
+        return Ok(());
+    }
+    let outcome = agent_suite::sandbox::run(&policy, &command)?;
+    for warning in &outcome.enforcement.warnings {
+        eprintln!("agent-suite sandbox WARNING: {warning}");
+    }
+    eprintln!(
+        "agent-suite sandbox: {} (child exit {})",
+        outcome.enforcement.summary(),
+        outcome.exit_code
+    );
+    sign_ledger(
+        &sign,
+        "sandbox_run",
+        serde_json::json!({
+            "program": program_name(&command),
+            "deny_net": policy.deny_net,
+            "landlock_abi": outcome.enforcement.landlock_abi,
+            "net_namespace": outcome.enforcement.net_namespace,
+            "rules": outcome.enforcement.rules_applied,
+            "exit_code": outcome.exit_code,
+        }),
+    )?;
+    std::process::exit(outcome.exit_code);
+}
+
+fn run_shadow_cmd(
+    opts: agent_suite::shadow::ShadowOptions,
+    json: bool,
+    fail_on_change: bool,
+    sign: Option<PathBuf>,
+    command: Vec<String>,
+) -> Result<()> {
+    let report = agent_suite::shadow::run_shadow(&opts, &command)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+    } else {
+        print!("{}", report.render_text());
+    }
+    sign_ledger(
+        &sign,
+        "shadow_run",
+        serde_json::json!({
+            "program": program_name(&command),
+            "created": report.created.len(),
+            "modified": report.modified.len(),
+            "deleted": report.deleted.len(),
+            "network_blocked": report.network_blocked,
+            "exit_code": report.exit_code,
+            "timed_out": report.timed_out,
+        }),
+    )?;
+    if fail_on_change && report.has_changes() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_lease(action: LeaseAction) -> Result<()> {
+    use agent_suite::lease;
+    let now = lease::now_secs();
+    match action {
+        LeaseAction::Issue {
+            scopes,
+            ttl_secs,
+            max_calls,
+            store,
+            json,
+            sign_ledger: sign,
+        } => {
+            let store = store.unwrap_or_else(lease::default_store_path);
+            let issued = lease::issue(&store, &scopes, ttl_secs, max_calls, now)?;
+            sign_ledger(
+                &sign,
+                "lease_issue",
+                serde_json::json!({
+                    "lease_id": issued.lease.id,
+                    "scopes": issued.lease.scopes,
+                    "expires_at": issued.lease.expires_at,
+                    "max_calls": issued.lease.max_calls,
+                }),
+            )?;
+            if json {
+                let mut v = issued.lease.public_json(now);
+                v["token"] = serde_json::json!(issued.token);
+                v["token_note"] = serde_json::json!("shown once; only its SHA-256 hash is stored");
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("lease issued: {}", issued.lease.id);
+                println!("  scopes:     {}", issued.lease.scopes.join(", "));
+                println!(
+                    "  expires in: {}s   max calls: {}",
+                    issued.lease.expires_at - now,
+                    issued.lease.max_calls
+                );
+                println!("  token (shown once, store it now): {}", issued.token);
+            }
+            Ok(())
+        }
+        LeaseAction::Check {
+            id,
+            token,
+            scope,
+            store,
+            json,
+            sign_ledger: sign,
+        } => {
+            let store = store.unwrap_or_else(lease::default_store_path);
+            let outcome = lease::check(&store, id.as_deref(), token.as_deref(), &scope, now)?;
+            let (allowed, lease_id, remaining, reason) = match &outcome {
+                lease::CheckOutcome::Allowed {
+                    lease_id,
+                    calls_remaining,
+                } => (true, Some(lease_id.clone()), Some(*calls_remaining), None),
+                lease::CheckOutcome::Denied { reason } => (false, None, None, Some(reason.clone())),
+            };
+            sign_ledger(
+                &sign,
+                if allowed {
+                    "lease_check_allowed"
+                } else {
+                    "lease_check_denied"
+                },
+                serde_json::json!({
+                    "lease_id": lease_id,
+                    "scope": scope,
+                    "calls_remaining": remaining,
+                }),
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "allowed": allowed,
+                        "lease_id": lease_id,
+                        "calls_remaining": remaining,
+                        "reason": reason,
+                    }))?
+                );
+            } else if allowed {
+                println!(
+                    "allowed (lease {}, {} call(s) remaining)",
+                    lease_id.as_deref().unwrap_or("?"),
+                    remaining.unwrap_or(0)
+                );
+            } else {
+                println!("denied: {}", reason.as_deref().unwrap_or("denied"));
+            }
+            if !allowed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        LeaseAction::Revoke {
+            id,
+            token,
+            store,
+            sign_ledger: sign,
+        } => {
+            let store = store.unwrap_or_else(lease::default_store_path);
+            let revoked = lease::revoke(&store, id.as_deref(), token.as_deref())?;
+            sign_ledger(
+                &sign,
+                "lease_revoke",
+                serde_json::json!({ "lease_id": revoked }),
+            )?;
+            println!("lease revoked: {revoked}");
+            Ok(())
+        }
+        LeaseAction::List { store, json } => {
+            let store = store.unwrap_or_else(lease::default_store_path);
+            let leases = lease::list(&store)?;
+            if json {
+                let v: Vec<_> = leases.iter().map(|l| l.public_json(now)).collect();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else if leases.is_empty() {
+                println!("no leases in {}", store.display());
+            } else {
+                for l in &leases {
+                    println!(
+                        "{}  [{}]  scopes={}  calls {}/{}  expires_at {}",
+                        l.id,
+                        l.status(now),
+                        l.scopes.join(","),
+                        l.calls_used,
+                        l.max_calls,
+                        l.expires_at
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_verify_ledger(audit_log: PathBuf, json: bool) -> Result<()> {
+    match suite_policy::verify_chain(&audit_log) {
+        Ok(count) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ledger": audit_log.display().to_string(),
+                        "ok": true,
+                        "entries": count,
+                    }))?
+                );
+            } else {
+                println!(
+                    "ledger OK — {count} entr{} hash-chained, no tampering detected ({})",
+                    if count == 1 { "y" } else { "ies" },
+                    audit_log.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ledger": audit_log.display().to_string(),
+                        "ok": false,
+                        "error": e.to_string(),
+                    }))?
+                );
+            } else {
+                println!("ledger verification FAILED: {e:#}");
+            }
+            std::process::exit(1);
+        }
     }
 }
 
