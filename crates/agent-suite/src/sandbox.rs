@@ -137,6 +137,48 @@ fn is_within(path: &Path, parent: &Path) -> bool {
     path != parent && path.starts_with(parent)
 }
 
+/// Canonical form of a path that may not exist yet: canonicalize the
+/// deepest existing ancestor, then re-append the nonexistent suffix.
+///
+/// Rules are stored canonicalized, so a merely lexical absolute deny
+/// path never prefix-matches them where canonicalization changes the
+/// spelling — macOS temp dirs (`/var/...` vs `/private/var/...`) and
+/// Windows (`C:\...` vs the `\\?\C:\...` verbatim prefix). That made
+/// the nonexistent-deny check below silently pass on those platforms
+/// while rejecting on Linux. Resolving through the existing ancestor
+/// puts both sides in the same canonical space on every platform.
+/// `.`/`..` in the suffix are folded lexically, which is sound there:
+/// a component that does not exist cannot be a symlink redirecting
+/// `..` somewhere else.
+fn canonicalize_maybe_nonexistent(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    for ancestor in absolute.ancestors() {
+        if let Ok(mut resolved) = ancestor.canonicalize() {
+            let suffix = absolute.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            for component in suffix.components() {
+                match component {
+                    std::path::Component::Normal(part) => resolved.push(part),
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    // Prefix/RootDir cannot appear in a suffix stripped
+                    // from an absolute path; ignore defensively.
+                    _ => {}
+                }
+            }
+            return Ok(resolved);
+        }
+    }
+    // No ancestor canonicalized (not even the root) — fall back to the
+    // lexical form rather than failing policy resolution outright.
+    Ok(absolute)
+}
+
 /// Expand `rule` into per-entry rules that skip `deny` (which must be
 /// strictly inside `rule.path`). Recursion follows the denied path
 /// down one directory level at a time.
@@ -223,12 +265,10 @@ pub fn resolve_rules(policy: &SandboxPolicy) -> Result<Vec<Rule>> {
         let deny = if deny_exists {
             canonical(deny_raw)?
         } else {
-            // Lexical absolute form for the within-checks below.
-            if deny_raw.is_absolute() {
-                deny_raw.clone()
-            } else {
-                std::env::current_dir()?.join(deny_raw)
-            }
+            // Canonical-parent form for the within-checks below, so a
+            // future path under an allowed (canonicalized) rule is
+            // recognized on macOS/Windows too, not just Linux.
+            canonicalize_maybe_nonexistent(deny_raw)?
         };
         let mut next: Vec<Rule> = Vec::new();
         for rule in rules.drain(..) {
@@ -887,6 +927,47 @@ mod tests {
         let err = resolve_rules(&policy).unwrap_err().to_string();
         assert!(err.contains("cannot subtract"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deny_nonexistent_nested_under_allowed_parent_is_rejected() {
+        // Neither intermediate directory exists: resolution must walk
+        // up to the allowed parent itself and still recognize the deny
+        // as sitting under it (the macOS /private and Windows \\?\
+        // canonical-prefix cases).
+        let dir = temp_dir("future-deny-nested");
+        let policy = SandboxPolicy {
+            cwd: Some(dir.clone()),
+            deny_paths: vec![dir.join("no/such/dir/secret.txt")],
+            ..Default::default()
+        };
+        let err = resolve_rules(&policy).unwrap_err().to_string();
+        assert!(err.contains("cannot subtract"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonexistent_path_resolves_under_canonical_parent() {
+        let dir = temp_dir("canon-parent");
+        let resolved = canonicalize_maybe_nonexistent(&dir.join("a/../future.txt")).unwrap();
+        assert_eq!(resolved, dir.canonicalize().unwrap().join("future.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deny_nonexistent_outside_allowed_is_accepted() {
+        // A future deny path that is not under any allow rule needs no
+        // subtraction, so it must not be rejected.
+        let dir = temp_dir("future-deny-outside");
+        let other = temp_dir("future-deny-other");
+        let policy = SandboxPolicy {
+            cwd: Some(dir.clone()),
+            deny_paths: vec![other.join("not-created-yet.txt")],
+            ..Default::default()
+        };
+        assert!(resolve_rules(&policy).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[test]
