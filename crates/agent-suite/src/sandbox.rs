@@ -808,8 +808,10 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "agent-suite-sandbox-test-{}-{name}",
+            "agent-suite-sandbox-test-{}-{name}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

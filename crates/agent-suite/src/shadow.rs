@@ -303,7 +303,9 @@ fn copy_tree(
         }
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
-            stats.skipped_symlinks.push(rel_path.display().to_string());
+            stats
+                .skipped_symlinks
+                .push(rel_path.display().to_string().replace('\\', "/"));
             continue;
         }
         if file_type.is_dir() {
@@ -351,7 +353,7 @@ fn snapshot(root: &Path, include_git: bool) -> Result<BTreeMap<String, SnapshotE
                 walk(&entry.path(), &rel_path, include_git, out)?;
             } else if ft.is_file() {
                 out.insert(
-                    rel_path.display().to_string(),
+                    rel_path.display().to_string().replace('\\', "/"),
                     SnapshotEntry {
                         size: entry.metadata()?.len(),
                         hash: hash_file(&entry.path())?,
@@ -438,8 +440,12 @@ pub fn run_shadow(opts: &ShadowOptions, command: &[String]) -> Result<ShadowRepo
         bail!("shadow: workdir {} is not a directory", workdir.display());
     }
 
+    // Atomic counter: pid+nanos alone collides when parallel
+    // callers land on the same coarse clock tick (seen on macOS).
+    static SHADOW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let shadow_n = SHADOW_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let shadow_dir = std::env::temp_dir().join(format!(
-        "agent-suite-shadow-{}-{}",
+        "agent-suite-shadow-{}-{shadow_n}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -560,8 +566,10 @@ mod tests {
     use super::*;
 
     fn temp_workdir(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "agent-suite-shadow-test-{}-{name}",
+            "agent-suite-shadow-test-{}-{name}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

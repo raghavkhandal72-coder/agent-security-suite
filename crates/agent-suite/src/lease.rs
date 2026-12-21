@@ -293,8 +293,19 @@ fn save(store: &Path, leases: &[Lease]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, store)
-        .with_context(|| format!("writing lease store {}", store.display()))?;
+    // Portable replace: Unix rename overwrites, Windows rename
+    // fails when the destination exists. The store lock is held by
+    // callers, so removing first on that path is safe.
+    if let Err(first) = std::fs::rename(&tmp, store) {
+        if store.exists() {
+            std::fs::remove_file(store)
+                .with_context(|| format!("replacing lease store {} ({first})", store.display()))?;
+            std::fs::rename(&tmp, store)
+                .with_context(|| format!("writing lease store {}", store.display()))?;
+        } else {
+            return Err(first).with_context(|| format!("writing lease store {}", store.display()));
+        }
+    }
     Ok(())
 }
 
@@ -461,8 +472,10 @@ mod tests {
     use super::*;
 
     fn temp_store(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "agent-suite-lease-test-{}-{name}",
+            "agent-suite-lease-test-{}-{name}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

@@ -20,8 +20,10 @@ fn run(args: &[&str], cwd: &PathBuf) -> Output {
 }
 
 fn temp_dir(name: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
-        "agent-suite-cli-test-{}-{name}",
+        "agent-suite-cli-test-{}-{name}-{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -40,16 +42,20 @@ fn stderr(out: &Output) -> String {
 #[test]
 fn sandbox_dry_run_prints_policy_and_runs_nothing() {
     let dir = temp_dir("dry-run");
+    // Portable deny target inside cwd (exists, so subtraction
+    // applies on every platform; /etc/passwd does not exist on
+    // Windows and rooted paths resolve differently there).
+    std::fs::write(dir.join("secret.txt"), "dry-run-secret-marker").unwrap();
     let out = run(
         &[
             "sandbox",
             "--dry-run",
             "--deny-net",
             "--deny-path",
-            "/etc/passwd",
+            "secret.txt",
             "--",
             "cat",
-            "/etc/passwd",
+            "secret.txt",
         ],
         &dir,
     );
@@ -58,8 +64,15 @@ fn sandbox_dry_run_prints_policy_and_runs_nothing() {
     assert!(text.contains("dry run"), "{text}");
     assert!(text.contains("DENIED"), "{text}");
     assert!(text.contains("landlock allowlist"), "{text}");
-    // The command itself did not run: no passwd contents leaked.
-    assert!(!text.contains("root:"), "{text}");
+    // The command itself did not run: no secret contents leaked,
+    // and the denied file is not under any allowlist rule line.
+    assert!(!text.contains("dry-run-secret-marker"), "{text}");
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.contains("secret.txt") && l.contains('[')),
+        "denied path leaked into allowlist: {text}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
