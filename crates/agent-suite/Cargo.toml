@@ -12,6 +12,7 @@ readme = "README.md"
 description = "Codex-style 2-pane TUI dashboard for agent-security-suite (slop-guard findings, mcp.lock, policy, audit log)"
 
 [dependencies]
+clap_complete = "4"
 suite-policy = { package = "agent-security-suite-policy", version = "0.2.0", path = "../suite-policy" }
 slop-guard = { package = "slopsquat-guard", version = "0.2.0", path = "../slop-guard" }
 mcp-lock = { version = "0.2.0", path = "../mcp-lock" }

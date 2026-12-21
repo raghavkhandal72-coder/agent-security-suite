@@ -12,6 +12,7 @@ readme = "README.md"
 description = "Blocks AI-hallucinated (slopsquatted) packages before they are installed"
 
 [dependencies]
+clap_complete = "4"
 suite-policy = { package = "agent-security-suite-policy", version = "0.2.0", path = "../suite-policy" }
 anyhow.workspace = true
 clap.workspace = true
