@@ -35,6 +35,7 @@ dependencies = [
  "mcp-lock",
  "ratatui",
  "serde_json",
+ "sha2",
  "slopsquat-guard",
 ]
 

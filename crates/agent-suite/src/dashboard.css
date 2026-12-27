@@ -1,0 +1,39 @@
+:root { color-scheme:dark; --line:#293749; --muted:#a8b9cb; --accent:#61e2bf }
+* { box-sizing:border-box }
+body { background:#0a101b; color:#edf4fc; margin:0; font:15px/1.55 system-ui,sans-serif; overflow-wrap:anywhere }
+main { max-width:1080px; margin:auto; padding:clamp(16px,4vw,50px) }
+nav,header { display:flex; gap:1rem; flex-wrap:wrap; justify-content:space-between; align-items:center }
+nav { border-bottom:1px solid var(--line); padding-bottom:1rem }
+nav strong { font:600 14px monospace; color:var(--accent); letter-spacing:.12em }
+a { color:#9ccaff; text-underline-offset:4px }
+h1 { font-size:clamp(26px,4vw,42px); letter-spacing:-.04em; margin:1.2rem 0 0 }
+h2 { font-size:18px; margin:0 0 12px }
+small { color:var(--muted); margin-left:.5rem; font-weight:400 }
+.sub,footer { color:var(--muted); font-size:14px }
+.metrics { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin:18px 0 }
+section,.metrics div { background:#111c2b; border:1px solid var(--line); padding:clamp(12px,2vw,22px); border-radius:14px; margin-bottom:14px }
+.metrics div { margin:0; color:var(--muted); font-size:14px }
+.metrics b { display:block; font-size:32px; line-height:1.3; font-variant-numeric:tabular-nums }
+.score,.ok { color:var(--accent) }
+.warn { color:#ffce76 }
+.fail { color:#ff938e }
+.chart { display:flex; gap:8px; height:130px; padding-top:28px; border-bottom:1px solid var(--line); background:repeating-linear-gradient(transparent 0 31px,#213146 31px 32px) }
+.chart div { flex:1; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; font:12px monospace }
+.chart i { background:#5379ae; width:80%; border-radius:4px 4px 0 0; flex-shrink:0; min-height:2px }
+.chart div:last-child i { background:var(--accent) }
+summary { cursor:pointer; padding:6px 0 }
+table { width:100%; border-collapse:collapse }
+td,th { text-align:left; padding:12px 8px; border-bottom:1px solid var(--line); vertical-align:top }
+th { color:var(--muted); font-size:13px }
+.badge { font:600 12px monospace }
+code { font:14px monospace }
+footer { padding-top:1rem }
+@media(max-width:680px) {
+  .metrics { grid-template-columns:repeat(2,1fr) }
+  tr:first-child { display:none }
+  tr,td { display:block }
+  td { padding:2px 0; border:0 }
+  tr { padding:10px 0; border-top:1px solid var(--line) }
+  .chart { gap:2px }
+  .chart div { font-size:10px }
+}

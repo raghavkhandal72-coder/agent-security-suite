@@ -131,6 +131,9 @@ enum Command {
         /// Write a self-contained HTML report to this file.
         #[arg(long)]
         html: Option<PathBuf>,
+        /// Prior report JSON for score history and changes (repeat up to 12 times).
+        #[arg(long, requires = "html", value_name = "REPORT.json")]
+        baseline: Vec<PathBuf>,
         /// Print machine-readable JSON instead of the text summary.
         #[arg(long)]
         json: bool,
@@ -475,6 +478,7 @@ fn main() -> Result<()> {
             lock,
             skip_keychain,
             html,
+            baseline,
             json,
         }) => {
             let report = agent_suite::report::build_report(&agent_suite::report::ReportOptions {
@@ -486,7 +490,10 @@ fn main() -> Result<()> {
                 path_env: None,
             });
             if let Some(file) = &html {
-                std::fs::write(file, agent_suite::report::render_html(&report))?;
+                std::fs::write(
+                    file,
+                    agent_suite::report::render_dashboard(&report, &baseline)?,
+                )?;
                 println!("report written to {}", file.display());
             }
             if json {
