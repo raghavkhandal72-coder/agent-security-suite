@@ -687,3 +687,21 @@ MIT — see [LICENSE](LICENSE).
 </div>
 
 
+
+### Offline dashboard and score history
+
+Save a JSON snapshot for each scan. Use the same project path, policy and
+probe settings across runs. Reports may contain private paths or package names.
+
+```sh
+agent-suite report . --skip-keychain --json > previous.json
+# After changing the project
+agent-suite report . --skip-keychain --baseline previous.json --html dashboard.html
+```
+
+Open dashboard.html locally. Repeat --baseline with up to 12 report files.
+The chart sorts by timestamp and compares the latest previous snapshot to
+the current scan. New and removed flags compare failed check names and blocked
+packages by ecosystem and name. A flag disappearing can also mean scan coverage
+changed. Scores are heuristic. The usual nonzero exit on action needed applies
+even when reports were written successfully. No scripts or remote assets.

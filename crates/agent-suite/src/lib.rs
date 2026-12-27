@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+mod dashboard;
 pub mod doctor;
 pub mod init;
 pub mod lease;
